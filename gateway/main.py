@@ -1,0 +1,532 @@
+import json
+import logging
+import os
+import re
+import secrets
+import time
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from .api_dependencies import get_redis, get_team
+from .cache import (
+    LocalSentenceEmbedder,
+    cache_hit_key,
+    cacheable_request,
+    completion_cost_inr,
+    completion_usage,
+    lookup_cached_response,
+    store_cached_response,
+)
+from .analytics import router as analytics_router
+from .db.models import ApiKey, Team
+from .db.migrations import apply_gateway_migrations
+from .db.session import get_db_session
+from .evaluations import router as evaluations_router
+from .limits import (
+    AuthenticatedTeam,
+    LimitExceeded,
+    enforce_request_limits,
+    record_usage,
+)
+from .providers import GroqProvider, OllamaProvider
+from .prompt_registry import router as prompt_registry_router
+from .guardrails import (
+    find_blocked_topic,
+    json_schema_validation_error,
+    redact_pii,
+    response_content,
+    requested_json_schema,
+)
+from .routing import ProviderRouter, ProvidersUnavailable, UpstreamProviderError
+from .schemas import ChatCompletionRequest, EvalTeamRequest, EvalTeamResponse
+from .security import hash_api_key
+from .traces import publish_trace_event
+
+logger = logging.getLogger(__name__)
+CHAOS_HEADER = re.compile(r"^fail-provider=(groq|ollama)$")
+SUPPORTED_POLICIES = {"cheapest", "fastest", "best_quality"}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    database_url = os.getenv(
+        "DATABASE_URL",
+        "postgresql+asyncpg://tomato:tomato@localhost:5432/tomato_ai",
+    )
+    engine = create_async_engine(database_url, pool_pre_ping=True)
+    redis = Redis.from_url(
+        os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+        decode_responses=True,
+        socket_connect_timeout=1,
+        socket_timeout=1,
+    )
+    router = ProviderRouter(redis)
+    embedder = LocalSentenceEmbedder()
+    try:
+        await apply_gateway_migrations(engine)
+        app.state.engine = engine
+        app.state.session_factory = async_sessionmaker(engine, expire_on_commit=False)
+        app.state.redis = redis
+        app.state.router = router
+        app.state.embedder = embedder
+        yield
+    finally:
+        await router.close()
+        await redis.aclose()
+        await engine.dispose()
+
+
+app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        origin.strip()
+        for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+        if origin.strip()
+    ],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+app.include_router(prompt_registry_router)
+app.include_router(evaluations_router)
+app.include_router(analytics_router)
+
+
+async def _publish_request_trace(request: Request) -> bool:
+    redis = getattr(request.app.state, "redis", None)
+    if redis is None:
+        logger.error("Trace Redis client is unavailable")
+        return False
+    try:
+        await publish_trace_event(redis, request.state.tomato_trace)
+    except RedisError:
+        logger.exception("Could not publish request trace")
+        return False
+    return True
+
+
+@app.middleware("http")
+async def publish_chat_traces(request: Request, call_next: Any) -> Any:
+    if request.url.path != "/v1/chat/completions" or request.method != "POST":
+        return await call_next(request)
+    started_at = time.perf_counter()
+    request.state.tomato_trace = {
+        "request_id": str(uuid.uuid4()),
+        "team_id": "",
+        "route_policy": "",
+        "provider": "",
+        "model": "",
+        "tokens": 0,
+        "cost_inr": "0",
+        "latency_ms": 0,
+        "cache_hit": False,
+        "fallback_used": False,
+        "request": {},
+        "response": {},
+        "status": "completed",
+    }
+    request.state.trace_started_at = started_at
+    try:
+        response = await call_next(request)
+    except BaseException:
+        trace = request.state.tomato_trace
+        trace["latency_ms"] = int((time.perf_counter() - started_at) * 1000)
+        trace["status"] = "error"
+        await _publish_request_trace(request)
+        raise
+
+    trace = request.state.tomato_trace
+    trace["latency_ms"] = int((time.perf_counter() - started_at) * 1000)
+    trace["status"] = "completed" if response.status_code < 400 else "error"
+    response.headers["X-Request-ID"] = trace["request_id"]
+    if getattr(request.state, "defer_tomato_trace", False):
+        return response
+    published = await _publish_request_trace(request)
+    if not published and response.status_code < 400:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Request trace publishing is unavailable"},
+            headers={"X-Request-ID": trace["request_id"]},
+        )
+    return response
+
+
+@app.exception_handler(LimitExceeded)
+async def limit_exceeded_handler(request: Request, error: LimitExceeded) -> JSONResponse:
+    headers = (
+        {"Retry-After": str(error.retry_after)}
+        if error.retry_after is not None
+        else None
+    )
+    return JSONResponse(
+        status_code=429,
+        headers=headers,
+        content={
+            "error": {
+                "message": str(error),
+                "type": "rate_limit_error",
+                "param": None,
+                "code": "rate_limit_exceeded",
+            }
+        },
+    )
+
+
+def get_router(request: Request) -> ProviderRouter:
+    return request.app.state.router
+
+
+def get_embedder(request: Request) -> LocalSentenceEmbedder:
+    return request.app.state.embedder
+
+
+async def enforce_chat_limits(
+    request: Request,
+    authenticated: Annotated[AuthenticatedTeam, Depends(get_team)],
+    redis: Annotated[Redis, Depends(get_redis)],
+) -> None:
+    request.state.tomato_trace.update(
+        team_id=str(authenticated.team.id),
+        route_policy=authenticated.team.default_policy or "cheapest",
+    )
+    try:
+        await enforce_request_limits(redis, authenticated)
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+def get_forced_provider(value: str | None) -> str | None:
+    if value is None:
+        return None
+    match = CHAOS_HEADER.fullmatch(value.strip())
+    if match is None:
+        raise HTTPException(
+            status_code=400,
+            detail="X-Tomato-Chaos must use fail-provider=groq or fail-provider=ollama",
+        )
+    return match.group(1)
+
+
+def _jsonable_completion(response: Any) -> dict[str, Any]:
+    if isinstance(response, dict):
+        return response
+    if hasattr(response, "model_dump"):
+        return response.model_dump(mode="json", exclude_none=True)
+    raise HTTPException(status_code=502, detail="Provider returned an invalid response")
+
+
+def _sse_chunk(chunk: Any) -> str:
+    if isinstance(chunk, dict):
+        import json
+
+        payload = json.dumps(chunk, separators=(",", ":"))
+    elif hasattr(chunk, "model_dump_json"):
+        payload = chunk.model_dump_json(exclude_none=True)
+    elif hasattr(chunk, "model_dump"):
+        import json
+
+        payload = json.dumps(chunk.model_dump(mode="json", exclude_none=True))
+    else:
+        import json
+
+        payload = json.dumps(chunk)
+    return f"data: {payload}\n\n"
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(
+    body: ChatCompletionRequest,
+    request: Request,
+    authenticated: Annotated[AuthenticatedTeam, Depends(get_team)],
+    router: Annotated[ProviderRouter, Depends(get_router)],
+    session: Annotated[Any, Depends(get_db_session)],
+    redis: Annotated[Redis, Depends(get_redis)],
+    embedder: Annotated[LocalSentenceEmbedder, Depends(get_embedder)],
+    _limits: Annotated[None, Depends(enforce_chat_limits)],
+    chaos: Annotated[str | None, Header(alias="X-Tomato-Chaos")] = None,
+) -> Any:
+    forced_provider = get_forced_provider(chaos)
+    payload = body.model_dump(exclude_none=True)
+    payload["messages"] = redact_pii(body.messages)
+    team = authenticated.team
+    policy = team.default_policy if team.default_policy in SUPPORTED_POLICIES else "cheapest"
+    trace = request.state.tomato_trace
+    trace.update(
+        team_id=str(team.id),
+        route_policy=policy,
+        request=redact_pii(payload),
+    )
+    blocked_topic = find_blocked_topic(body.messages, team.blocked_topics)
+    if blocked_topic is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="The prompt contains a topic blocked for this team",
+        )
+    try:
+        schema = requested_json_schema(payload.get("response_format"))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+    embedding: list[float] | None = None
+    is_cacheable = cacheable_request(payload)
+    if is_cacheable:
+        try:
+            embedding = await embedder.embed(
+                json.dumps(
+                    body.messages,
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+            cached_response = await lookup_cached_response(
+                session,
+                team_id=team.id,
+                payload=payload,
+                embedding=embedding,
+            )
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        if cached_response is not None:
+            try:
+                await redis.incr(cache_hit_key(team.id))
+            except RedisError as error:
+                logger.exception("Could not increment semantic cache hit metric")
+                raise HTTPException(
+                    status_code=503, detail="Cache metrics are unavailable"
+                ) from error
+            trace.update(
+                cache_hit=True,
+                response=redact_pii(cached_response),
+            )
+            return JSONResponse(
+                content=cached_response,
+                headers={"X-Tomato-Cache": "HIT"},
+            )
+    try:
+        if body.stream:
+            routed = await router.stream(
+                payload, policy=policy, forced_provider=forced_provider
+            )
+
+            async def events() -> AsyncIterator[str]:
+                input_tokens = 0
+                output_tokens = 0
+                try:
+                    async for chunk in routed.chunks:
+                        chunk_input, chunk_output = completion_usage(chunk)
+                        input_tokens += chunk_input
+                        output_tokens += chunk_output
+                        yield _sse_chunk(chunk)
+                    if input_tokens or output_tokens:
+                        cost = completion_cost_inr(
+                            routed.model, input_tokens, output_tokens
+                        )
+                        await record_usage(
+                            redis,
+                            team_id=team.id,
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                            cost_inr=cost,
+                        )
+                    yield "data: [DONE]\n\n"
+                except (RuntimeError, ValueError) as error:
+                    logger.exception("Could not account streamed completion")
+                    yield _sse_chunk(
+                        {
+                            "error": {
+                                "message": str(error),
+                                "type": "server_error",
+                                "code": "usage_accounting_error",
+                            }
+                        }
+                    )
+                finally:
+                    trace.update(
+                        provider=routed.provider,
+                        model=routed.model,
+                        tokens=input_tokens + output_tokens,
+                        cost_inr=str(
+                            completion_cost_inr(
+                                routed.model, input_tokens, output_tokens
+                            )
+                        ),
+                        fallback_used=routed.fallback_used,
+                        response={"streamed": True},
+                    )
+                    trace["latency_ms"] = int(
+                        (time.perf_counter() - request.state.trace_started_at) * 1000
+                    )
+                    await _publish_request_trace(request)
+
+            request.state.defer_tomato_trace = True
+            trace.update(provider=routed.provider, model=routed.model)
+            return StreamingResponse(
+                events(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Tomato-Provider": routed.provider,
+                    "X-Tomato-Model": routed.model,
+                },
+            )
+
+        routed = await router.complete(
+            payload, policy=policy, forced_provider=forced_provider
+        )
+    except ProvidersUnavailable as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except UpstreamProviderError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+    response = _jsonable_completion(routed.response)
+    input_tokens, output_tokens = completion_usage(response)
+    fallback_used = routed.fallback_used
+    final_provider = routed.provider
+    final_model = routed.model
+    validation_error = (
+        json_schema_validation_error(response, schema) if schema is not None else None
+    )
+    if validation_error is not None and schema is not None:
+        message_content = response_content(response)
+        repair_payload = dict(payload)
+        repair_payload["messages"] = [
+            *payload["messages"],
+            {
+                "role": "assistant",
+                "content": redact_pii(message_content if isinstance(message_content, str) else ""),
+            },
+            {
+                "role": "user",
+                "content": redact_pii(
+                    "Repair the JSON response so it satisfies the requested schema. "
+                    f"Validation error: {validation_error}. Return only valid JSON."
+                ),
+            },
+        ]
+        try:
+            repaired = await router.complete(
+                repair_payload, policy=policy, forced_provider=forced_provider
+            )
+        except ProvidersUnavailable as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        except UpstreamProviderError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+        repaired_response = _jsonable_completion(repaired.response)
+        repaired_input, repaired_output = completion_usage(repaired_response)
+        input_tokens += repaired_input
+        output_tokens += repaired_output
+        response = repaired_response
+        final_provider = repaired.provider
+        final_model = repaired.model
+        fallback_used = fallback_used or repaired.fallback_used
+        validation_error = json_schema_validation_error(response, schema)
+
+    cost = completion_cost_inr(final_model, input_tokens, output_tokens)
+    trace.update(
+        provider=final_provider,
+        model=final_model,
+        tokens=input_tokens + output_tokens,
+        cost_inr=str(cost),
+        fallback_used=fallback_used,
+        response=redact_pii(response),
+    )
+    try:
+        await record_usage(
+            redis,
+            team_id=team.id,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_inr=cost,
+        )
+    except (RuntimeError, ValueError) as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if validation_error is not None:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": "Model output did not satisfy the requested JSON schema after one repair attempt",
+                "validation_error": validation_error,
+            },
+        )
+    if is_cacheable and embedding is not None:
+        try:
+            await store_cached_response(
+                session,
+                team_id=team.id,
+                payload=payload,
+                response=response,
+                embedding=embedding,
+            )
+        except (RuntimeError, ValueError) as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+    headers = {
+        "X-Tomato-Provider": final_provider,
+        "X-Tomato-Model": final_model,
+        "X-Tomato-Cache": "MISS" if is_cacheable else "BYPASS",
+    }
+    return JSONResponse(content=response, headers=headers)
+
+
+def _eval_hooks_enabled() -> bool:
+    return os.getenv("ENABLE_EVAL_HOOKS", "false").strip().lower() == "true"
+
+
+def _require_eval_hooks() -> None:
+    if not _eval_hooks_enabled():
+        raise HTTPException(status_code=404, detail="Not found")
+
+
+@app.post("/api/eval/team", response_model=EvalTeamResponse)
+async def create_eval_team(
+    body: EvalTeamRequest,
+    session: Any = Depends(get_db_session),
+) -> EvalTeamResponse:
+    _require_eval_hooks()
+    api_key = f"tomato_{secrets.token_urlsafe(32)}"
+    team = Team(
+        name=f"eval-{uuid.uuid4().hex}",
+        default_policy=body.default_policy,
+        rpm=body.rpm,
+        budget_inr=body.budget_inr,
+        blocked_topics=body.blocked_topics or [],
+    )
+    try:
+        async with session.begin():
+            session.add(team)
+            await session.flush()
+            session.add(
+                ApiKey(
+                    team_id=team.id,
+                    name="evaluation",
+                    key_hash=hash_api_key(api_key),
+                    rpm=body.rpm,
+                )
+            )
+    except SQLAlchemyError as error:
+        logger.exception("Could not create evaluation team")
+        raise HTTPException(
+            status_code=503, detail="Evaluation team storage is unavailable"
+        ) from error
+    return EvalTeamResponse(api_key=api_key)
+
+
+@app.get("/api/eval/providers")
+async def list_eval_providers() -> dict[str, list[str]]:
+    _require_eval_hooks()
+    return {"providers": [GroqProvider.name, OllamaProvider.name]}
