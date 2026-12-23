@@ -31,11 +31,10 @@ return {1, tostring(spent)}
 RECORD_USAGE_SCRIPT = """
 local input_tokens = tonumber(ARGV[1])
 local output_tokens = tonumber(ARGV[2])
-local cost = tonumber(ARGV[3])
 redis.call('HINCRBY', KEYS[1], 'input_tokens', input_tokens)
 redis.call('HINCRBY', KEYS[1], 'output_tokens', output_tokens)
 redis.call('HINCRBY', KEYS[1], 'total_tokens', input_tokens + output_tokens)
-local spent = redis.call('HINCRBYFLOAT', KEYS[1], 'cost_inr', cost)
+local spent = redis.call('HINCRBYFLOAT', KEYS[1], 'cost_inr', ARGV[3])
 redis.call('HSET', KEYS[1], 'spent_inr', spent)
 return spent
 """

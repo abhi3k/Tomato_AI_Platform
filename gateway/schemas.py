@@ -46,7 +46,7 @@ class EvalRunRequest(BaseModel):
     slug: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=200)
     v1: int = Field(gt=0)
     v2: int = Field(gt=0)
-    dataset: list[EvalDatasetItem] = Field(min_length=1, max_length=100)
+    dataset: list[EvalDatasetItem] = Field(min_length=1, max_length=10)
 
     @model_validator(mode="after")
     def versions_must_differ(self) -> "EvalRunRequest":

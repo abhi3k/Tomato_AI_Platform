@@ -98,6 +98,7 @@ def api_client(monkeypatch: Any):
         key_hash="0" * 64,
     )
     app.state.redis = redis
+    app.state.session_factory = lambda: session
     app.dependency_overrides[get_team] = lambda: AuthenticatedTeam(team, key)
     app.dependency_overrides[get_db_session] = lambda: session
     with TestClient(app) as client:
@@ -137,8 +138,18 @@ def test_prompt_registry_versions_and_promotion(api_client: Any) -> None:
     assert session.commits == 3
 
 
-def test_eval_run_persists_config_and_queues_background_job(api_client: Any) -> None:
+def test_eval_run_persists_config_and_schedules_background_job(
+    api_client: Any, monkeypatch: Any
+) -> None:
     client, session, redis, team = api_client
+    scheduled: list[uuid.UUID] = []
+
+    async def fake_process_eval_run(run_id: uuid.UUID, _session_factory: Any) -> None:
+        scheduled.append(run_id)
+
+    monkeypatch.setattr(
+        "gateway.evaluations.process_eval_run", fake_process_eval_run
+    )
     session.scalars_values = [
         [
             Prompt(
@@ -172,7 +183,8 @@ def test_eval_run_persists_config_and_queues_background_job(api_client: Any) -> 
     assert response.json()["status"] == "pending"
     run = next(entity for entity in session.entities if isinstance(entity, EvalRun))
     assert run.config["versions"] == {"1": "Be concise", "2": "Be accurate"}
-    assert len(redis.jobs) == 1
+    assert scheduled == [run.id]
+    assert not redis.jobs
 
 
 def test_analytics_summary_and_trace_listing_are_team_scoped(api_client: Any) -> None:

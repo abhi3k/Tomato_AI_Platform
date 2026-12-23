@@ -1,13 +1,8 @@
-import json
 import logging
-import os
 import uuid
-from datetime import datetime, timezone
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from redis.asyncio import Redis
-from redis.exceptions import RedisError
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .api_dependencies import get_team
 from .db.models import EvalRun, Prompt
 from .db.session import get_db_session
+from .eval_worker import process_eval_run
 from .guardrails import redact_pii
 from .limits import AuthenticatedTeam
 from .schemas import EvalRunRequest
@@ -38,6 +34,7 @@ def _run_summary(run: EvalRun) -> dict[str, Any]:
 async def start_eval_run(
     body: EvalRunRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     authenticated: Annotated[AuthenticatedTeam, Depends(get_team)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
@@ -89,25 +86,11 @@ async def start_eval_run(
             status_code=503, detail="Evaluation storage is unavailable"
         ) from error
 
-    redis: Redis = request.app.state.redis
-    queue = os.getenv("EVAL_QUEUE", "tomato:evals")
-    try:
-        await redis.lpush(queue, json.dumps({"run_id": str(run.id)}))
-    except RedisError as error:
-        run.status = "failed"
-        run.results = {"error": "Evaluation queue is unavailable"}
-        run.completed_at = datetime.now(timezone.utc)
-        try:
-            await session.commit()
-        except SQLAlchemyError as storage_error:
-            await session.rollback()
-            logger.exception("Could not record evaluation queue failure")
-            raise HTTPException(
-                status_code=503, detail="Evaluation storage is unavailable"
-            ) from storage_error
-        raise HTTPException(
-            status_code=503, detail="Evaluation queue is unavailable"
-        ) from error
+    background_tasks.add_task(
+        process_eval_run,
+        run.id,
+        request.app.state.session_factory,
+    )
     return {"id": str(run.id), "status": run.status}
 
 

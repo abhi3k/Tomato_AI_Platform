@@ -190,7 +190,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--base-url",
-        default=os.getenv("OPENAI_BASE_URL", "http://localhost:8000/v1"),
+        default=os.getenv("GATEWAY_BASE_URL", "http://localhost:8000/v1"),
     )
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL", "auto"))
     parser.add_argument("--db", type=Path)

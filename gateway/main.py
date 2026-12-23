@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -9,17 +10,17 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .api_dependencies import get_redis, get_team
 from .cache import (
-    LocalSentenceEmbedder,
+    GeminiEmbedder,
     cache_hit_key,
     cacheable_request,
     completion_cost_inr,
@@ -29,8 +30,7 @@ from .cache import (
 )
 from .analytics import router as analytics_router
 from .db.models import ApiKey, Team
-from .db.migrations import apply_gateway_migrations
-from .db.session import get_db_session
+from .db.session import create_database_engine, get_db_session
 from .evaluations import router as evaluations_router
 from .limits import (
     AuthenticatedTeam,
@@ -50,30 +50,26 @@ from .guardrails import (
 from .routing import ProviderRouter, ProvidersUnavailable, UpstreamProviderError
 from .schemas import ChatCompletionRequest, EvalTeamRequest, EvalTeamResponse
 from .security import hash_api_key
-from .traces import publish_trace_event
+from .traces import persist_trace_event, publish_trace_event
 
 logger = logging.getLogger(__name__)
 CHAOS_HEADER = re.compile(r"^fail-provider=(groq|gemini)$")
 SUPPORTED_POLICIES = {"cheapest", "fastest", "best_quality"}
+_pending_trace_tasks: set[asyncio.Task[None]] = set()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    database_url = os.getenv(
-        "DATABASE_URL",
-        "postgresql+asyncpg://tomato:tomato@localhost:5432/tomato_ai",
-    )
-    engine = create_async_engine(database_url, pool_pre_ping=True)
+    engine = create_database_engine()
     redis = Redis.from_url(
         os.getenv("REDIS_URL", "redis://localhost:6379/0"),
         decode_responses=True,
-        socket_connect_timeout=1,
-        socket_timeout=1,
+        socket_connect_timeout=5,
+        socket_timeout=5,
     )
     router = ProviderRouter(redis)
-    embedder = LocalSentenceEmbedder()
+    embedder = GeminiEmbedder()
     try:
-        await apply_gateway_migrations(engine)
         app.state.engine = engine
         app.state.session_factory = async_sessionmaker(engine, expire_on_commit=False)
         app.state.redis = redis
@@ -81,6 +77,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.embedder = embedder
         yield
     finally:
+        await embedder.aclose()
         await router.close()
         await redis.aclose()
         await engine.dispose()
@@ -102,17 +99,39 @@ app.include_router(evaluations_router)
 app.include_router(analytics_router)
 
 
-async def _publish_request_trace(request: Request) -> bool:
-    redis = getattr(request.app.state, "redis", None)
-    if redis is None:
-        logger.error("Trace Redis client is unavailable")
-        return False
+async def _finalize_request_trace(
+    redis: Redis,
+    session_factory: async_sessionmaker[AsyncSession],
+    trace: dict[str, Any],
+    started_at: float,
+    status_code: int,
+) -> None:
+    trace["latency_ms"] = int((time.perf_counter() - started_at) * 1000)
+    trace["status"] = "completed" if status_code < 400 else "error"
     try:
-        await publish_trace_event(redis, request.state.tomato_trace)
+        await publish_trace_event(redis, trace)
     except RedisError:
         logger.exception("Could not publish request trace")
-        return False
-    return True
+    try:
+        await persist_trace_event(session_factory, trace)
+    except SQLAlchemyError:
+        logger.exception("Could not persist request trace")
+
+
+def _schedule_failed_request_trace(request: Request, started_at: float) -> None:
+    trace = request.state.tomato_trace
+    trace["status"] = "error"
+    task = asyncio.create_task(
+        _finalize_request_trace(
+            request.app.state.redis,
+            request.app.state.session_factory,
+            trace,
+            started_at,
+            500,
+        )
+    )
+    _pending_trace_tasks.add(task)
+    task.add_done_callback(_pending_trace_tasks.discard)
 
 
 @app.middleware("http")
@@ -135,29 +154,26 @@ async def publish_chat_traces(request: Request, call_next: Any) -> Any:
         "response": {},
         "status": "completed",
     }
-    request.state.trace_started_at = started_at
     try:
         response = await call_next(request)
     except BaseException:
-        trace = request.state.tomato_trace
-        trace["latency_ms"] = int((time.perf_counter() - started_at) * 1000)
-        trace["status"] = "error"
-        await _publish_request_trace(request)
+        _schedule_failed_request_trace(request, started_at)
         raise
 
     trace = request.state.tomato_trace
-    trace["latency_ms"] = int((time.perf_counter() - started_at) * 1000)
-    trace["status"] = "completed" if response.status_code < 400 else "error"
     response.headers["X-Request-ID"] = trace["request_id"]
-    if getattr(request.state, "defer_tomato_trace", False):
-        return response
-    published = await _publish_request_trace(request)
-    if not published and response.status_code < 400:
-        return JSONResponse(
-            status_code=503,
-            content={"detail": "Request trace publishing is unavailable"},
-            headers={"X-Request-ID": trace["request_id"]},
-        )
+    background_tasks = BackgroundTasks()
+    if response.background is not None:
+        background_tasks.add_task(response.background)
+    background_tasks.add_task(
+        _finalize_request_trace,
+        request.app.state.redis,
+        request.app.state.session_factory,
+        trace,
+        started_at,
+        response.status_code,
+    )
+    response.background = background_tasks
     return response
 
 
@@ -186,7 +202,7 @@ def get_router(request: Request) -> ProviderRouter:
     return request.app.state.router
 
 
-def get_embedder(request: Request) -> LocalSentenceEmbedder:
+def get_embedder(request: Request) -> GeminiEmbedder:
     return request.app.state.embedder
 
 
@@ -256,7 +272,7 @@ async def chat_completions(
     router: Annotated[ProviderRouter, Depends(get_router)],
     session: Annotated[Any, Depends(get_db_session)],
     redis: Annotated[Redis, Depends(get_redis)],
-    embedder: Annotated[LocalSentenceEmbedder, Depends(get_embedder)],
+    embedder: Annotated[GeminiEmbedder, Depends(get_embedder)],
     _limits: Annotated[None, Depends(enforce_chat_limits)],
     chaos: Annotated[str | None, Header(alias="X-Tomato-Chaos")] = None,
 ) -> Any:
@@ -288,7 +304,7 @@ async def chat_completions(
         try:
             embedding = await embedder.embed(
                 json.dumps(
-                    body.messages,
+                    payload["messages"],
                     sort_keys=True,
                     ensure_ascii=False,
                     separators=(",", ":"),
@@ -369,12 +385,7 @@ async def chat_completions(
                         fallback_used=routed.fallback_used,
                         response={"streamed": True},
                     )
-                    trace["latency_ms"] = int(
-                        (time.perf_counter() - request.state.trace_started_at) * 1000
-                    )
-                    await _publish_request_trace(request)
 
-            request.state.defer_tomato_trace = True
             trace.update(provider=routed.provider, model=routed.model)
             return StreamingResponse(
                 events(),

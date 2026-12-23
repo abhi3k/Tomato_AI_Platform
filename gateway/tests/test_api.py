@@ -6,7 +6,7 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
-from gateway.cache import LocalSentenceEmbedder
+from gateway.cache import EMBEDDING_DIMENSIONS
 from gateway.db.models import ApiKey, Team
 from gateway.db.session import get_db_session
 from gateway.limits import AuthenticatedTeam
@@ -170,9 +170,13 @@ class FakeRedis:
         return f"{len(self.events)}-0"
 
 
-class FakeEmbedder(LocalSentenceEmbedder):
+class FakeEmbedder:
+    def __init__(self) -> None:
+        self.inputs: list[str] = []
+
     async def embed(self, text: str) -> list[float]:
-        return [1.0] + [0.0] * 383
+        self.inputs.append(text)
+        return [1.0] + [0.0] * (EMBEDDING_DIMENSIONS - 1)
 
 
 def override_chat_dependencies(
@@ -205,6 +209,7 @@ def override_chat_dependencies(
     app.dependency_overrides[get_redis] = lambda: fake_redis
     app.dependency_overrides[get_embedder] = lambda: FakeEmbedder()
     app.state.redis = fake_redis
+    app.state.session_factory = lambda: fake_session
     return fake_session, fake_redis, fake_router
 
 def test_eval_provider_endpoint_is_gated(monkeypatch: Any) -> None:
@@ -276,7 +281,7 @@ async def test_bearer_auth_looks_up_api_key_hash_and_team() -> None:
 
 def test_chat_completion_returns_openai_json(monkeypatch: Any) -> None:
     monkeypatch.setenv("GROQ_API_KEY", "")
-    _, redis, _ = override_chat_dependencies()
+    session, redis, _ = override_chat_dependencies()
     try:
         with TestClient(app) as client:
             response = client.post(
@@ -301,6 +306,7 @@ def test_chat_completion_returns_openai_json(monkeypatch: Any) -> None:
     assert usage["input_tokens"] == 2
     assert usage["output_tokens"] == 3
     assert usage["cost_inr"] >= 0
+    assert any("INSERT INTO traces" in str(statement) for statement in session.statements)
 
 
 def test_chaos_header_is_forwarded_to_router(monkeypatch: Any) -> None:
@@ -325,7 +331,7 @@ def test_chaos_header_is_forwarded_to_router(monkeypatch: Any) -> None:
 
 def test_chat_completion_stream_returns_sse(monkeypatch: Any) -> None:
     monkeypatch.setenv("GROQ_API_KEY", "")
-    override_chat_dependencies()
+    _, redis, _ = override_chat_dependencies()
     try:
         with TestClient(app) as client:
             response = client.post(
@@ -342,6 +348,8 @@ def test_chat_completion_stream_returns_sse(monkeypatch: Any) -> None:
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
     assert "data: [DONE]" in response.text
+    assert len(redis.events) == 1
+    assert redis.events[0][1]["response"] == '{"streamed":true}'
 
 
 def test_chat_completion_returns_openai_rpm_error() -> None:
@@ -462,6 +470,37 @@ def test_pii_is_redacted_before_provider_and_in_trace() -> None:
     assert "user@example.in" not in trace["request"]
     assert "9876543210" not in trace["response"]
     assert "reply@example.in" not in trace["response"]
+
+
+def test_pii_is_redacted_before_external_embedding() -> None:
+    override_chat_dependencies()
+    embedder = FakeEmbedder()
+    app.dependency_overrides[get_embedder] = lambda: embedder
+    prompt = (
+        "Phone +91 98765 43210, user@example.in, Aadhaar 1234 5678 9012, "
+        "PAN ABCDE1234F"
+    )
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": prompt}],
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert len(embedder.inputs) == 1
+    assert "[REDACTED_PHONE]" in embedder.inputs[0]
+    assert "[REDACTED_EMAIL]" in embedder.inputs[0]
+    assert "[REDACTED_AADHAAR]" in embedder.inputs[0]
+    assert "[REDACTED_PAN]" in embedder.inputs[0]
+    assert "98765 43210" not in embedder.inputs[0]
+    assert "user@example.in" not in embedder.inputs[0]
 
 
 def test_blocked_topic_returns_400_and_still_publishes_trace() -> None:

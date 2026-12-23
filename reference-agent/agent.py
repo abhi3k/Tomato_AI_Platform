@@ -8,7 +8,7 @@ from openai import OpenAI
 
 from orders import OrderStore
 
-BASE_URL = os.getenv("OPENAI_BASE_URL", "http://gateway:8000/v1")
+BASE_URL = os.getenv("GATEWAY_BASE_URL", "http://localhost:8000/v1")
 MODEL = os.getenv("OPENAI_MODEL", "auto")
 MAX_TOOL_ROUNDS = 8
 
@@ -83,7 +83,7 @@ class SupportAgent:
         self,
         *,
         api_key: str | None = None,
-        base_url: str = BASE_URL,
+        base_url: str | None = None,
         model: str = MODEL,
         orders: OrderStore | None = None,
     ) -> None:
@@ -91,7 +91,10 @@ class SupportAgent:
         if not key:
             raise ValueError("Set TOMATO_API_KEY to a team API key")
         timeout = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "180"))
-        self.client = OpenAI(base_url=base_url, api_key=key, timeout=timeout)
+        resolved_base_url = base_url or os.getenv("GATEWAY_BASE_URL", BASE_URL)
+        self.client = OpenAI(
+            base_url=resolved_base_url, api_key=key, timeout=timeout
+        )
         self.model = model
         self.orders = orders or OrderStore()
         self.messages: list[dict[str, Any]] = [

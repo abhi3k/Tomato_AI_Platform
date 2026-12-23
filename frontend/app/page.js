@@ -2,9 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-const API_URL = (
-  process.env.NEXT_PUBLIC_GATEWAY_URL || "http://localhost:8000"
-).replace(/\/$/, "");
+const API_URL = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/$/, "");
 
 function metricValue(value, suffix = "") {
   if (value === undefined || value === null || Number.isNaN(Number(value))) {

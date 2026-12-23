@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS semantic_cache (
     cache_key VARCHAR(512) NOT NULL,
     query TEXT NOT NULL,
     response TEXT NOT NULL,
-    embedding vector(384) NOT NULL,
+    embedding vector(768) NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at TIMESTAMPTZ
 );

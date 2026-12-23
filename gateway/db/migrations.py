@@ -55,12 +55,12 @@ async def apply_gateway_migrations(engine: AsyncEngine) -> None:
                 "AND NOT attribute.attisdropped"
             )
         )
-        if dimension != "vector(384)":
+        if dimension != "vector(768)":
             await connection.execute(text("DELETE FROM semantic_cache"))
             await connection.execute(
                 text(
                     "ALTER TABLE semantic_cache ALTER COLUMN embedding "
-                    "TYPE vector(384) USING "
-                    "(array_fill(0::real, ARRAY[384])::vector(384))"
+                    "TYPE vector(768) USING "
+                    "(array_fill(0::real, ARRAY[768])::vector(768))"
                 )
             )

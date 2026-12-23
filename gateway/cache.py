@@ -1,12 +1,13 @@
-import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
+import httpx
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,45 +15,73 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .db.models import SemanticCache
 
 logger = logging.getLogger(__name__)
-EMBEDDING_DIMENSIONS = 384
-_MISSING = object()
-
+EMBEDDING_DIMENSIONS = 768
+GEMINI_EMBEDDING_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    "gemini-embedding-2:embedContent"
+)
 DEFAULT_MODEL_PRICING: dict[str, tuple[Decimal, Decimal]] = {
     "llama-3.3-70b-versatile": (Decimal("50.15"), Decimal("67.15")),
     "llama-3.1-8b-instant": (Decimal("4.25"), Decimal("6.80")),
 }
 
 
-class LocalSentenceEmbedder:
-    def __init__(self, model_name: str | None = None) -> None:
-        self.model_name = model_name or os.getenv(
-            "SENTENCE_TRANSFORMER_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
-        )
-        self._model: Any = None
-        self._lock = asyncio.Lock()
-
-    def _load_model(self) -> Any:
-        os.environ.setdefault("USE_TF", "0")
-        from sentence_transformers import SentenceTransformer
-
-        return SentenceTransformer(self.model_name)
+class GeminiEmbedder:
+    def __init__(
+        self,
+        api_key: str | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.api_key = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
+        self._client = client or httpx.AsyncClient(timeout=20.0)
+        self._owns_client = client is None
 
     async def embed(self, text: str) -> list[float]:
-        async with self._lock:
-            if self._model is None:
-                self._model = await asyncio.to_thread(self._load_model)
-            vector = await asyncio.to_thread(
-                self._model.encode,
-                text,
-                normalize_embeddings=True,
-                convert_to_numpy=True,
+        if not self.api_key:
+            raise RuntimeError("GEMINI_API_KEY is required for semantic cache embeddings")
+        try:
+            response = await self._client.post(
+                GEMINI_EMBEDDING_URL,
+                headers={"x-goog-api-key": self.api_key},
+                json={
+                    "content": {
+                        "parts": [
+                            {"text": f"task: sentence similarity | query: {text}"}
+                        ]
+                    },
+                    "output_dimensionality": EMBEDDING_DIMENSIONS,
+                },
             )
-        if len(vector) != EMBEDDING_DIMENSIONS:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as error:
             raise RuntimeError(
-                f"Embedding model returned {len(vector)} dimensions; "
-                f"expected {EMBEDDING_DIMENSIONS}"
+                f"Gemini embedding request failed with HTTP "
+                f"{error.response.status_code}"
+            ) from error
+        except httpx.HTTPError as error:
+            raise RuntimeError("Gemini embedding request failed") from error
+        try:
+            values = response.json()["embedding"]["values"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError("Gemini returned an invalid embedding response") from error
+        if (
+            not isinstance(values, list)
+            or len(values) != EMBEDDING_DIMENSIONS
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                for value in values
             )
-        return vector.tolist()
+        ):
+            raise RuntimeError(
+                f"Gemini embedding must contain {EMBEDDING_DIMENSIONS} finite numbers"
+            )
+        return [float(value) for value in values]
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
 
 
 def cacheable_request(payload: dict[str, Any]) -> bool:

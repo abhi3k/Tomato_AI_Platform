@@ -1,75 +1,63 @@
 # Tomato reference customer-support agent
 
-This demo includes a seeded SQLite orders database, a command-line agent, and
-a small browser chat UI. The agent uses the official OpenAI Python SDK with
-`base_url=http://gateway:8000/v1`; all model turns, including tool-call turns,
-therefore pass through the Tomato gateway.
+This demo contains a seeded SQLite orders database, an OpenAI-SDK CLI, and a
+small browser chat UI. Every model turn, including tool-call turns, is sent to
+the Tomato gateway. The agent uses synthetic customer details and enforces its
+refund rules again inside the SQLite transaction that issues a refund.
 
-The sample orders use synthetic customer details. Refunds are allowed only for
-delivered orders within 30 days. The `issue_refund` tool checks this rule again
-inside a SQLite transaction, so the model cannot bypass eligibility or issue a
-duplicate refund.
+## Configure the gateway and team key
 
-## Create a team key
-
-The dashboard and agent need a team API key. Enable the development-only team
-endpoint in the root `.env` file:
-
-```text
-ENABLE_EVAL_HOOKS=true
-```
-
-Start the gateway stack, then create a key:
+Create a team key through `POST /api/eval/team` in a development environment
+with `ENABLE_EVAL_HOOKS=true`, then set the returned key and the gateway URL.
+The deployed Vercel origin and local gateway are both supported:
 
 ```powershell
-docker compose up -d postgres redis gateway trace-worker
-curl.exe -X POST http://localhost:8000/api/eval/team `
-  -H "Content-Type: application/json" -d "{}"
+$env:TOMATO_API_KEY = "<team-api-key>"
+$env:GATEWAY_BASE_URL = "https://<your-deployment>.vercel.app/v1"
+# For local development instead:
+# $env:GATEWAY_BASE_URL = "http://localhost:8000/v1"
 ```
 
-Copy the returned `api_key` into the root `.env` as `TOMATO_API_KEY`. Keep the
-key out of source control and disable `ENABLE_EVAL_HOOKS` after provisioning.
-The key is passed to the agent container as an environment variable and is
-never sent to the browser.
+The agent defaults to `http://localhost:8000/v1` if `GATEWAY_BASE_URL` is
+unset. Keep the API key out of source control and disable
+`ENABLE_EVAL_HOOKS` after provisioning.
 
-Configure `GEMINI_API_KEY` and/or `GROQ_API_KEY` in `.env` before live
-requests. Gemini uses `gemini-3.5-flash-lite`; the agent client timeout is
-configurable with `OPENAI_TIMEOUT_SECONDS`.
+## Install and run
 
-## Run the web or CLI agent
+From the repository root, install the reference-agent dependencies:
 
 ```powershell
-docker compose up --build -d customer-agent trace-worker
+python -m pip install -r reference-agent/requirements.txt
 ```
 
-Open [http://localhost:8500](http://localhost:8500), or use the CLI:
+Run the CLI:
 
 ```powershell
-docker compose run --rm customer-agent python cli.py
+python reference-agent/cli.py
 ```
 
-The SQLite database is persisted in the `reference_orders` Compose volume. Its
-path inside the agent container is `/app/data/orders.db`; sample rows are
-created on first start. Reset only the demo data when needed:
+Or start the browser UI on port 8500:
 
 ```powershell
-docker compose exec customer-agent python orders.py --db /app/data/orders.db --reset
+uvicorn web:app --app-dir reference-agent --host 127.0.0.1 --port 8500
 ```
 
-## Verify multi-turn tool calls, PII redaction, and traces
-
-Run the deterministic refund scenarios through the same gateway URL:
+Open `http://localhost:8500`. The SQLite database is created and seeded at the
+default path on first use. Reset only the demo data with:
 
 ```powershell
-docker compose run --rm customer-agent python run_scenarios.py
+python reference-agent/orders.py --reset
 ```
 
-The script uses a temporary seeded orders database, tests an eligible refund,
-an expired refund window, and an undelivered order. The first scenario includes
-synthetic Indian phone and Aadhaar values. It waits for trace-worker
-persistence, verifies each recorded tool-call turn by request ID, and fails if
-raw PII appears in those traces or if the redaction markers are missing.
+## Verify refund scenarios and traces
 
-For local CLI use outside Compose, set `OPENAI_BASE_URL` to
-`http://localhost:8000/v1`; inside Compose the configured URL is
-`http://gateway:8000/v1`.
+Run three multi-turn refund scenarios against the configured gateway:
+
+```powershell
+python reference-agent/run_scenarios.py
+```
+
+The scenarios exercise an eligible refund, an expired refund window, and an
+undelivered order. One includes synthetic Indian phone and Aadhaar values. The
+script verifies each OpenAI request ID appears in the gateway traces, tool-call
+turns are present, and raw phone/Aadhaar values are absent from stored traces.
