@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from .cache import completion_cost_inr, completion_usage
 from .db.models import EvalRun
 from .guardrails import redact_pii, response_content
-from .providers import GroqProvider, OllamaProvider, OpenAICompatibleProvider
+from .providers import GeminiProvider, GroqProvider, OpenAICompatibleProvider
 
 logger = logging.getLogger("tomato-eval-worker")
 EVAL_QUEUE = os.getenv("EVAL_QUEUE", "tomato:evals")
@@ -149,7 +149,7 @@ async def process_eval_run(
         providers = (
             providers_factory()
             if providers_factory is not None
-            else [GroqProvider(), OllamaProvider()]
+            else [GroqProvider(), GeminiProvider()]
         )
         try:
             results = await evaluate_comparison(

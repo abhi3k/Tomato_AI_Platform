@@ -38,8 +38,8 @@ class StubRouter:
             "RoutedResponse",
             (),
             {
-                "provider": "ollama",
-                "model": "llama3.2",
+                "provider": "gemini",
+                "model": "gemini-3.5-flash-lite",
                 "fallback_used": False,
                 "response": {
                     "id": "chatcmpl-test",
@@ -81,7 +81,7 @@ class StubRouter:
                 "choices": [{"delta": {"content": "hello"}}],
             }
 
-        return RoutedStream("ollama", "llama3.2", chunks())
+        return RoutedStream("gemini", "gemini-3.5-flash-lite", chunks())
 
 
 class FakeSession:
@@ -219,7 +219,7 @@ def test_eval_provider_endpoint_lists_adapters(monkeypatch: Any) -> None:
     with TestClient(app) as client:
         response = client.get("/api/eval/providers")
     assert response.status_code == 200
-    assert response.json() == {"providers": ["groq", "ollama"]}
+    assert response.json() == {"providers": ["groq", "gemini"]}
 
 
 def test_eval_team_returns_key_and_stores_optional_policy_data(
@@ -296,7 +296,7 @@ def test_chat_completion_returns_openai_json(monkeypatch: Any) -> None:
         response.json()["choices"][0]["message"]["tool_calls"][0]["function"]["name"]
         == "lookup"
     )
-    assert response.headers["x-tomato-provider"] == "ollama"
+    assert response.headers["x-tomato-provider"] == "gemini"
     usage = next(iter(redis.hashes.values()))
     assert usage["input_tokens"] == 2
     assert usage["output_tokens"] == 3

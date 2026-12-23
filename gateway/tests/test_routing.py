@@ -81,9 +81,9 @@ async def test_unknown_model_uses_policy_default_model() -> None:
         fastest_model="groq-fast",
         best_quality_model="groq-quality",
     )
-    ollama = FakeProvider("ollama", default_model="ollama-default")
+    gemini = FakeProvider("gemini", default_model="gemini-3.5-flash-lite")
     router = ProviderRouter(
-        MemoryRedis(), [groq, ollama], retry_attempts=1, backoff_seconds=0
+        MemoryRedis(), [groq, gemini], retry_attempts=1, backoff_seconds=0
     )
 
     result = await router.complete(
@@ -103,9 +103,9 @@ async def test_quality_policy_uses_quality_model() -> None:
         fastest_model="groq-fast",
         best_quality_model="groq-quality",
     )
-    ollama = FakeProvider("ollama", default_model="ollama-default")
+    gemini = FakeProvider("gemini", default_model="gemini-3.5-flash-lite")
     router = ProviderRouter(
-        MemoryRedis(), [groq, ollama], retry_attempts=1, backoff_seconds=0
+        MemoryRedis(), [groq, gemini], retry_attempts=1, backoff_seconds=0
     )
 
     result = await router.complete(
@@ -117,21 +117,37 @@ async def test_quality_policy_uses_quality_model() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cheapest_policy_prefers_gemini() -> None:
+    groq = FakeProvider("groq", default_model="groq-default")
+    gemini = FakeProvider("gemini", default_model="gemini-3.5-flash-lite")
+    router = ProviderRouter(
+        MemoryRedis(), [groq, gemini], retry_attempts=1, backoff_seconds=0
+    )
+
+    result = await router.complete(
+        {"model": "auto", "messages": []}, policy="cheapest"
+    )
+
+    assert result.provider == "gemini"
+    assert result.model == "gemini-3.5-flash-lite"
+
+
+@pytest.mark.asyncio
 async def test_rate_limit_falls_back_to_next_provider() -> None:
     groq = FakeProvider(
         "groq", default_model="groq-default", failure=provider_error(429)
     )
-    ollama = FakeProvider("ollama", default_model="ollama-default")
+    gemini = FakeProvider("gemini", default_model="gemini-3.5-flash-lite")
     redis = MemoryRedis()
     router = ProviderRouter(
-        redis, [groq, ollama], retry_attempts=1, backoff_seconds=0
+        redis, [groq, gemini], retry_attempts=1, backoff_seconds=0
     )
 
     result = await router.complete(
         {"model": "auto", "messages": []}, policy="fastest"
     )
 
-    assert result.provider == "ollama"
+    assert result.provider == "gemini"
     assert redis.values["tomato:circuit:groq:failures"] == 1
 
 
@@ -150,10 +166,10 @@ async def test_server_errors_and_timeouts_retry_with_exponential_backoff(
         default_model="groq-default",
         failures=[provider_error(503), TimeoutError(), provider_error(429)],
     )
-    ollama = FakeProvider("ollama", default_model="ollama-default")
+    gemini = FakeProvider("gemini", default_model="gemini-3.5-flash-lite")
     router = ProviderRouter(
         MemoryRedis(),
-        [groq, ollama],
+        [groq, gemini],
         retry_attempts=3,
         backoff_seconds=0.1,
     )
@@ -162,7 +178,7 @@ async def test_server_errors_and_timeouts_retry_with_exponential_backoff(
         {"model": "auto", "messages": []}, policy="fastest"
     )
 
-    assert result.provider == "ollama"
+    assert result.provider == "gemini"
     assert groq.calls == ["groq-default"] * 3
     assert delays == [0.1, 0.2]
 
@@ -170,10 +186,10 @@ async def test_server_errors_and_timeouts_retry_with_exponential_backoff(
 @pytest.mark.asyncio
 async def test_forced_provider_failure_falls_back_without_breaker_penalty() -> None:
     groq = FakeProvider("groq", default_model="groq-default")
-    ollama = FakeProvider("ollama", default_model="ollama-default")
+    gemini = FakeProvider("gemini", default_model="gemini-3.5-flash-lite")
     redis = MemoryRedis()
     router = ProviderRouter(
-        redis, [groq, ollama], retry_attempts=1, backoff_seconds=0
+        redis, [groq, gemini], retry_attempts=1, backoff_seconds=0
     )
 
     result = await router.complete(
@@ -182,6 +198,6 @@ async def test_forced_provider_failure_falls_back_without_breaker_penalty() -> N
         forced_provider="groq",
     )
 
-    assert result.provider == "ollama"
+    assert result.provider == "gemini"
     assert groq.calls == []
     assert not redis.values

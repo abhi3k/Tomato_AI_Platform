@@ -24,8 +24,8 @@ input/output prices (INR per million tokens) with a JSON object, for example:
 {"llama-3.3-70b-versatile":{"input":50.15,"output":67.15}}
 ```
 
-The configured Groq models have default estimates; local Ollama models default
-to zero cost.
+The configured Groq models have default estimates. Gemini model pricing is
+zero unless supplied in `MODEL_PRICING_INR_PER_1M`.
 
 ## Prompt registry, evaluations, and dashboard
 
@@ -37,11 +37,12 @@ The authenticated prompt registry stores team-scoped versions by slug:
 
 Submit an evaluation with `POST /api/evals/run`, including `slug`, `v1`, `v2`,
 and a `dataset` of `{ "input": "...", "expected_output": "..." }` items.
-Evaluation jobs run asynchronously against Groq and Ollama; use `GET /api/evals`
+Evaluation jobs run asynchronously against Groq and Gemini; use `GET /api/evals`
 or `GET /api/evals/{id}` to poll results. The worker reports JSON validity,
 exact-match accuracy, latency percentiles, and estimated INR cost. Configure
-`GROQ_API_KEY`, `OLLAMA_MODEL`, and optionally `MODEL_PRICING_INR_PER_1M`
-for live evaluations.
+`GROQ_API_KEY`, `GEMINI_API_KEY`, and optionally
+`MODEL_PRICING_INR_PER_1M` for live evaluations. Gemini uses
+`gemini-3.5-flash-lite`.
 
 `GET /api/metrics/summary` and `GET /api/traces` return authenticated,
 team-scoped analytics. The dashboard is served on port 3000 and accepts a team

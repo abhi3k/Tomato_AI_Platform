@@ -8,14 +8,14 @@ from typing import Any
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 from redis.exceptions import RedisError
 
-from .providers import GroqProvider, OllamaProvider, OpenAICompatibleProvider
+from .providers import GeminiProvider, GroqProvider, OpenAICompatibleProvider
 
 logger = logging.getLogger(__name__)
 
 POLICY_ORDER: dict[str, tuple[str, str]] = {
-    "cheapest": ("ollama", "groq"),
-    "fastest": ("groq", "ollama"),
-    "best_quality": ("groq", "ollama"),
+    "cheapest": ("gemini", "groq"),
+    "fastest": ("groq", "gemini"),
+    "best_quality": ("groq", "gemini"),
 }
 
 
@@ -129,7 +129,7 @@ class ProviderRouter:
         circuit_reset_seconds: int | None = None,
     ) -> None:
         self.providers = list(
-            providers if providers is not None else [GroqProvider(), OllamaProvider()]
+            providers if providers is not None else [GroqProvider(), GeminiProvider()]
         )
         self.providers_by_name = {provider.name: provider for provider in self.providers}
         self.retry_attempts = retry_attempts or int(

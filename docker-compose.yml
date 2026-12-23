@@ -28,22 +28,14 @@ services:
       timeout: 3s
       retries: 10
 
-  ollama:
-    image: ollama/ollama:latest
-    ports:
-      - "11434:11434"
-    volumes:
-      - ollama_data:/root/.ollama
-
   gateway:
     build:
       context: ./gateway
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato_ai}
       REDIS_URL: redis://redis:6379/0
-      OLLAMA_URL: http://ollama:11434
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
       CACHE_SIMILARITY_THRESHOLD: ${CACHE_SIMILARITY_THRESHOLD:-0.92}
       MODEL_PRICING_INR_PER_1M: ${MODEL_PRICING_INR_PER_1M:-}
@@ -58,8 +50,6 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      ollama:
-        condition: service_started
     healthcheck:
       test:
         - CMD
@@ -108,16 +98,13 @@ services:
       EVAL_QUEUE: ${EVAL_QUEUE:-tomato:evals}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
-      OLLAMA_URL: http://ollama:11434
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       MODEL_PRICING_INR_PER_1M: ${MODEL_PRICING_INR_PER_1M:-}
     depends_on:
       gateway:
         condition: service_healthy
       redis:
         condition: service_healthy
-      ollama:
-        condition: service_started
     restart: unless-stopped
 
   customer-agent:
@@ -151,5 +138,4 @@ services:
 volumes:
   postgres_data:
   redis_data:
-  ollama_data:
   reference_orders:

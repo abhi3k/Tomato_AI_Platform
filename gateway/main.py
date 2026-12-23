@@ -38,7 +38,7 @@ from .limits import (
     enforce_request_limits,
     record_usage,
 )
-from .providers import GroqProvider, OllamaProvider
+from .providers import GeminiProvider, GroqProvider
 from .prompt_registry import router as prompt_registry_router
 from .guardrails import (
     find_blocked_topic,
@@ -53,7 +53,7 @@ from .security import hash_api_key
 from .traces import publish_trace_event
 
 logger = logging.getLogger(__name__)
-CHAOS_HEADER = re.compile(r"^fail-provider=(groq|ollama)$")
+CHAOS_HEADER = re.compile(r"^fail-provider=(groq|gemini)$")
 SUPPORTED_POLICIES = {"cheapest", "fastest", "best_quality"}
 
 
@@ -212,7 +212,7 @@ def get_forced_provider(value: str | None) -> str | None:
     if match is None:
         raise HTTPException(
             status_code=400,
-            detail="X-Tomato-Chaos must use fail-provider=groq or fail-provider=ollama",
+            detail="X-Tomato-Chaos must use fail-provider=groq or fail-provider=gemini",
         )
     return match.group(1)
 
@@ -529,4 +529,4 @@ async def create_eval_team(
 @app.get("/api/eval/providers")
 async def list_eval_providers() -> dict[str, list[str]]:
     _require_eval_hooks()
-    return {"providers": [GroqProvider.name, OllamaProvider.name]}
+    return {"providers": [GroqProvider.name, GeminiProvider.name]}

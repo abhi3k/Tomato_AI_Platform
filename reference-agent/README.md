@@ -22,7 +22,7 @@ ENABLE_EVAL_HOOKS=true
 Start the gateway stack, then create a key:
 
 ```powershell
-docker compose up -d postgres redis ollama gateway trace-worker
+docker compose up -d postgres redis gateway trace-worker
 curl.exe -X POST http://localhost:8000/api/eval/team `
   -H "Content-Type: application/json" -d "{}"
 ```
@@ -32,10 +32,9 @@ key out of source control and disable `ENABLE_EVAL_HOOKS` after provisioning.
 The key is passed to the agent container as an environment variable and is
 never sent to the browser.
 
-The Compose Ollama service needs a model pulled before live requests, for
-example `docker compose exec ollama ollama pull llama3.2`. For slower local
-models, set `OLLAMA_MODEL` and increase `PROVIDER_TIMEOUT_SECONDS` in `.env`;
-the agent client timeout is configurable with `OPENAI_TIMEOUT_SECONDS`.
+Configure `GEMINI_API_KEY` and/or `GROQ_API_KEY` in `.env` before live
+requests. Gemini uses `gemini-3.5-flash-lite`; the agent client timeout is
+configurable with `OPENAI_TIMEOUT_SECONDS`.
 
 ## Run the web or CLI agent
 

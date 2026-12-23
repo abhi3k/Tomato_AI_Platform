@@ -84,27 +84,16 @@ class GroqProvider(OpenAICompatibleProvider):
         self.available = bool(key)
 
 
-class OllamaProvider(OpenAICompatibleProvider):
-    name = "ollama"
+class GeminiProvider(OpenAICompatibleProvider):
+    name = "gemini"
 
-    def __init__(
-        self,
-        *,
-        base_url: str | None = None,
-        default_model: str | None = None,
-    ) -> None:
-        model = default_model or os.getenv("OLLAMA_MODEL", "llama3.2")
-        endpoint = base_url or os.getenv(
-            "OLLAMA_URL", "http://localhost:11434"
-        )
-        if not endpoint.rstrip("/").endswith("/v1"):
-            endpoint = f"{endpoint.rstrip('/')}/v1"
+    def __init__(self) -> None:
+        api_key = os.getenv("GEMINI_API_KEY")
+        model = "gemini-3.5-flash-lite"
         super().__init__(
-            base_url=endpoint,
-            api_key="ollama",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            api_key=api_key or "gemini-not-configured",
             default_model=model,
-            supported_models=_configured_models(
-                "OLLAMA_MODELS", ",".join({model, "llama3.2", "llama3.1"})
-            ),
+            supported_models={model},
         )
-        self.available = True
+        self.available = bool(api_key)

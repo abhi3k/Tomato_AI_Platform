@@ -26,7 +26,7 @@ class FakeProvider:
 @pytest.mark.asyncio
 async def test_eval_scores_both_versions_and_providers() -> None:
     groq = FakeProvider("groq", '{"answer":"ok"}')
-    ollama = FakeProvider("ollama", "not-json")
+    gemini = FakeProvider("gemini", "not-json")
 
     results = await evaluate_comparison(
         slug="support-assistant",
@@ -35,14 +35,14 @@ async def test_eval_scores_both_versions_and_providers() -> None:
             {"input": "Say ok", "expected_output": '{"answer":"ok"}'},
             {"input": "Say anything", "expected_output": '{"answer":"other"}'},
         ],
-        providers=[groq, ollama],
+        providers=[groq, gemini],
     )
 
     assert results["dataset_size"] == 2
     assert set(results["comparisons"]) == {"v1", "v2"}
     assert results["comparisons"]["v1"]["providers"]["groq"]["json_validity"] == 1
     assert results["comparisons"]["v1"]["providers"]["groq"]["exact_match_accuracy"] == 0.5
-    assert results["comparisons"]["v2"]["providers"]["ollama"]["json_validity"] == 0
-    assert results["comparisons"]["v2"]["providers"]["ollama"]["errors"] == 0
+    assert results["comparisons"]["v2"]["providers"]["gemini"]["json_validity"] == 0
+    assert results["comparisons"]["v2"]["providers"]["gemini"]["errors"] == 0
     assert len(groq.payloads) == 4
     assert groq.payloads[0]["messages"][0]["content"] == "Be clear"
