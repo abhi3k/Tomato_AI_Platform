@@ -29,6 +29,7 @@ from .cache import (
     store_cached_response,
 )
 from .analytics import router as analytics_router
+from .agent_api import router as agent_router
 from .db.models import ApiKey, Team
 from .db.session import create_database_engine, get_db_session
 from .evaluations import router as evaluations_router
@@ -39,6 +40,7 @@ from .limits import (
     record_usage,
 )
 from .providers import GeminiProvider, GroqProvider
+from .orders import ensure_orders_schema, seed_orders
 from .prompt_registry import router as prompt_registry_router
 from .guardrails import (
     find_blocked_topic,
@@ -75,6 +77,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.redis = redis
         app.state.router = router
         app.state.embedder = embedder
+        await ensure_orders_schema(engine)
+        await seed_orders(app.state.session_factory)
         yield
     finally:
         await embedder.aclose()
@@ -97,6 +101,7 @@ app.add_middleware(
 app.include_router(prompt_registry_router)
 app.include_router(evaluations_router)
 app.include_router(analytics_router)
+app.include_router(agent_router)
 
 
 async def _finalize_request_trace(

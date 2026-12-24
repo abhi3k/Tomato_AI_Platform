@@ -55,7 +55,7 @@ The four logical planes map to code and managed services as follows:
 | Data Plane | `gateway/main.py` plus managed services | Authenticated OpenAI-compatible chat completions; rate/budget checks; prompt guardrails; optional semantic cache; provider routing; usage accounting. |
 | Control Plane | `gateway` routes plus PostgreSQL | Team/API-key provisioning is exposed only through the gated eval-team hook. Prompt registry, eval-run, metrics, and trace APIs are implemented as FastAPI routers. There is no separate control-plane service, role, or authorization scope beyond the team Bearer key on the normal APIs. |
 | Async Trace Pipeline | `gateway` + managed services | FastAPI response background tasks publish to Redis Stream `tomato:traces` and insert directly into PostgreSQL `traces`. |
-| Reference App | `reference-agent` | Local SQLite order/refund demo, CLI and browser interface, official OpenAI SDK client; sends every model turn (including each tool-call turn) to the configured gateway URL. |
+| Reference App | `gateway` + `reference-agent` | Postgres-backed refund tools and async agent loop in the gateway; dashboard playground and CLI client send every model turn through `/v1/chat/completions`. |
 
 `POST /api/evals/run` schedules `gateway.eval_worker.process_eval_run` with
 FastAPI `BackgroundTasks`; the evaluation comparison runs in that background
@@ -63,11 +63,8 @@ task without a separate process or Redis job queue.
 
 ## 2. **Repository Map & Module Responsibilities**
 
-The source-oriented tree below includes all files under the requested service
-directories and the root files present in this checkout. Generated Python
-bytecode, pytest/Ruff caches, `.git`, and the contents of the SQLite database
-file are omitted from the tree. `reference-agent/orders.db` is a local seeded
-SQLite data file and is present in the checkout.
+The source-oriented tree below includes the service directories and root
+files. Generated Python bytecode, pytest/Ruff caches, and `.git` are omitted.
 
 ```text
 .
@@ -122,15 +119,13 @@ SQLite data file and is present in the checkout.
 │   ├── agent.py
 │   ├── cli.py
 │   ├── index.html
-│   ├── orders.db                  # seeded local SQLite database
-│   ├── orders.py
 │   ├── requirements.txt
 │   ├── run_scenarios.py
 │   ├── web.py
 │   └── tests/
 │       ├── conftest.py
 │       ├── test_agent_config.py
-│       └── test_orders.py
+│       └── test_agent_config.py
 ```
 
 ### Gateway
@@ -149,10 +144,13 @@ SQLite data file and is present in the checkout.
 | `gateway/evaluations.py` | Authenticated eval create/list/fetch APIs. `POST /api/evals/run` stores a pending `EvalRun` and schedules `process_eval_run` with FastAPI `BackgroundTasks`; no Redis job push. |
 | `gateway/eval_worker.py` | `evaluate_comparison` and `process_eval_run` run prompt comparisons, score results, and persist status/results. `process_eval_run` is scheduled by FastAPI `BackgroundTasks`. |
 | `gateway/analytics.py` | Authenticated, team-filtered `/api/metrics/summary` and `/api/traces`. Uses PostgreSQL aggregate queries and the `Trace` model. |
-| `gateway/schemas.py` | Pydantic request/response definitions for chat, team hook, prompt registry, and eval input. Chat allows extra OpenAI-compatible fields. |
+| `gateway/agent_api.py` | Authenticated `/api/agent/orders` and `/api/agent/reset`; `/api/agent/chat` authenticates the API key supplied in its JSON body. |
+| `gateway/orders.py` | Idempotently creates the Postgres orders table/index, seeds/resets sample data, lists orders, and enforces policy with row-locked refund execution. |
+| `gateway/refund_agent.py` | Async `run_refund_agent` tool loop. Calls only the gateway chat-completions endpoint and dispatches tools to Postgres. |
+| `gateway/schemas.py` | Pydantic request/response definitions for chat, agent chat, team hook, prompt registry, and eval input. Chat allows extra OpenAI-compatible fields. |
 | `gateway/security.py` | `hash_api_key` SHA-256 helper. |
-| `gateway/db/models.py` | SQLAlchemy models `Team`, `ApiKey`, `Prompt`, `SemanticCache`, `Trace`, `EvalRun`; PostgreSQL JSONB and pgvector types/indexes. |
-| `gateway/db/init.sql` | Idempotent schema SQL, `vector` extension, indexes, and compatibility `ALTER TABLE` statements; can be applied manually to a PostgreSQL database. |
+| `gateway/db/models.py` | SQLAlchemy models `Team`, `ApiKey`, `Prompt`, `SemanticCache`, `Trace`, `EvalRun`, and `Order`; PostgreSQL JSONB and pgvector types/indexes. |
+| `gateway/db/init.sql` | Idempotent schema SQL, `vector` extension, indexes, and compatibility `ALTER TABLE` statements, including the Postgres `orders` table; can be applied manually. |
 | `gateway/db/init_db.py` | `python -m gateway.db.init_db` creates the extension/tables and applies migrations for Neon or another configured PostgreSQL database. |
 | `gateway/db/migrations.py` | `apply_gateway_migrations`; additive `ALTER`/index updates and migration to `vector(768)`. Invoked by the explicit initializer, not on every application startup. |
 | `gateway/db/session.py` | `create_database_engine` normalizes PostgreSQL TLS URLs and creates a pre-ping async engine with a 5-connection pool plus 5 overflow; `get_db_session` yields request sessions. |
@@ -163,7 +161,7 @@ SQLite data file and is present in the checkout.
 
 | File | Responsibility, key symbols, dependencies |
 |---|---|
-| `frontend/app/page.js` | Client-rendered dashboard. Reads an API key from an input/localStorage, polls metrics/traces/eval runs every 15 seconds, submits prompts, promotes a version, launches evals, and renders latency, spend, comparison, and trace views. Uses relative API URLs unless `NEXT_PUBLIC_API_URL` is set. |
+| `frontend/app/page.js` | Client-rendered dashboard and Refund Agent Playground. Reads an API key from input/localStorage, polls metrics/traces/eval runs, loads/resets Postgres orders, runs the agent, and links agent request IDs to Gateway Traces. |
 | `frontend/next.config.js` | Proxies local `/api/*` and `/v1/*` requests to `http://localhost:8000` when no API origin is configured. Vercel's top-level service rewrites handle deployed traffic. |
 | `frontend/app/globals.css` | Dashboard layout, charts, cards, tables, and responsive styling. |
 | `frontend/app/layout.js` | Root Next layout and metadata; imports the global CSS. |
@@ -179,28 +177,21 @@ prompt registry history independently of evaluation comparisons.
 
 | File | Responsibility, key symbols, dependencies |
 |---|---|
-| `reference-agent/orders.py` | SQLite DDL/seeding and `OrderStore` methods `lookup_order`, `check_refund_policy`, and `issue_refund`; 30-day delivered-order refund policy and transactional recheck. |
-| `reference-agent/orders.db` | Seeded local SQLite database file used by the reference agent. |
-| `reference-agent/agent.py` | `SupportAgent`, system prompt, the three OpenAI tool definitions, multi-turn SDK request/tool dispatch loop, request-ID collection, and `AgentReply`. Uses official `OpenAI` SDK at configured `base_url`. |
-| `reference-agent/cli.py` | Interactive terminal loop; prints tool names and gateway request IDs. |
-| `reference-agent/web.py` | FastAPI web service, `/`, `/health`, `/chat`, in-memory session dictionary, and shutdown close. Server reads `TOMATO_API_KEY`; the key is not sent to browser JavaScript. |
-| `reference-agent/index.html` | Standalone browser chat UI; sends chat text and `session_id` to the same-origin `/chat`. |
-| `reference-agent/run_scenarios.py` | Runs eligible, expired, and not-delivered refund flows through the gateway; checks policy/tool outcomes, polls persisted `/api/traces`, verifies all request IDs and tool-call responses, and checks for phone/Aadhaar redaction. |
+| `reference-agent/agent.py` | Synchronous CLI adapter for the gateway-hosted refund agent; returns tool events and request IDs. |
+| `reference-agent/cli.py` | Interactive terminal client that calls the authenticated gateway agent endpoint. |
+| `reference-agent/web.py` | Optional local browser client that forwards chat requests to the gateway. |
+| `reference-agent/index.html` | Standalone local browser chat UI; server-side client forwards messages to the gateway. |
+| `reference-agent/run_scenarios.py` | Resets Postgres demo orders, runs eligible/expired/not-delivered flows, verifies `/api/traces`, tool-call responses, and phone/Aadhaar/PAN redaction. |
 | `reference-agent/README.md` | Demo setup, key provisioning, execution, and scenario-verification instructions. |
-| `reference-agent/requirements.txt` | FastAPI, OpenAI SDK, and Uvicorn dependencies. |
-| `reference-agent/tests/*` | SQLite policy and refund/idempotency tests. |
+| `reference-agent/requirements.txt` | FastAPI, httpx, and Uvicorn dependencies for the optional local web client. |
 
-The SQLite `orders` table has `order_id` (primary key), `customer_name`,
-`phone`, `aadhaar`, `product`, `amount_inr`, `status`, `order_date`,
-`delivery_date`, `refund_id`, and `refunded_at`. Status is checked against
-`pending`, `shipped`, `delivered`, `refunded`, and `cancelled`. The seed rows
-are: `ORD-1001` delivered five days ago (eligible); `ORD-1002` delivered 45
-days ago (expired); `ORD-1003` shipped (not delivered); and `ORD-1004` already
-refunded. Seeded names and identifiers are synthetic fixtures. Refund
-eligibility is status delivered plus a nonfuture delivery date no more than 30
-days ago. `issue_refund` obtains `BEGIN IMMEDIATE`, rereads and rechecks the
-order, updates status/refund ID/time, and commits; this prevents duplicate
-refunds in the SQLite database.
+The gateway's Postgres `orders` table has the same mock order fields as the
+former local demo, including synthetic phone and Aadhaar values. Startup
+creates the orders table/index if absent, then seeds four orders only when the table is empty: `ORD-1001` is eligible, `ORD-1002`
+has an expired refund window, `ORD-1003` is not delivered, and `ORD-1004` is
+already refunded. `POST /api/agent/reset` restores these rows for repeatable
+demos. Refund issuance locks and rereads the row before checking eligibility,
+so concurrent calls cannot issue a second refund.
 
 ## 3. **End-to-End Request Lifecycle (Hot Path vs. Async Path)**
 
@@ -518,7 +509,7 @@ the pending run, then schedules `process_eval_run` through FastAPI
 `BackgroundTasks`. It does not push a job to Redis. Eval datasets accept 1–10
 items; the evaluator runs samples concurrently with a per-provider limit of
 five and updates the run's status/results in PostgreSQL. Vercel runs this work
-within the gateway function's configured 300-second maximum duration; this is
+within the gateway function's configured 60-second maximum duration; this is
 in-process work, not a durable queue.
 
 `evaluate_comparison` runs each dataset item for each prompt version and each
@@ -640,9 +631,9 @@ default exists.
 | `NEXT_PUBLIC_API_URL` | Unset | Frontend browser bundle | Unset uses relative same-origin requests; local Next.js rewrites proxy to `http://localhost:8000`. |
 | `GATEWAY_BASE_URL` | `http://localhost:8000/v1` | Reference-agent CLI/web/scenario runner | Set to the deployed Vercel origin plus `/v1` to exercise a remote gateway. |
 | `OPENAI_MODEL` | `auto` | Reference-agent | Optional requested model. |
-| `OPENAI_TIMEOUT_SECONDS` | `180` | Reference-agent | Timeout for the official OpenAI SDK client. |
+| `AGENT_TIMEOUT_SECONDS` | `50` | Gateway refund agent | Per-request timeout for the agent's call to the gateway chat endpoint. |
 | `TOMATO_API_KEY` | Empty | Reference-agent process | Required for agent chat; keep private and out of browser code. |
-| `ORDERS_DB_PATH` | Source-relative `reference-agent/orders.db` | Reference-agent | Optional SQLite database path. |
+| `AGENT_TIMEOUT_SECONDS` | `50` | Gateway refund agent | Timeout for each agent-to-gateway chat-completion request; outer Vercel function is limited to 60 seconds. |
 
 ## 6. **API Contract & Evaluation Hooks Reference**
 
@@ -700,6 +691,30 @@ The schema-validation form accepted in `response_format` is:
   dependency error, or trace-publish failure for a successful response.
 * The 429 response is the OpenAI-style object documented in M3. Most other
   `HTTPException`s use FastAPI's `{"detail": ...}` envelope.
+
+### Refund agent
+
+The Postgres demo orders table/index is created idempotently during gateway
+startup if absent, then seeded if empty. The
+following routes require `Authorization: Bearer <team-key>`:
+
+- `GET /api/agent/orders` returns order IDs, products, amounts, statuses, and
+  delivery/refund dates. Customer phone and Aadhaar values are not returned.
+- `POST /api/agent/chat` accepts `{"message":"...","api_key":"..."}` and
+  authenticates that key against `api_keys`. The gateway derives its public
+  `/v1` URL from the incoming request, runs the async refund agent, and returns the final
+  assistant response, PII-redacted request text, tool calls, execution log,
+  and trace IDs. The dashboard displays the redacted request, not the original
+  input.
+- `POST /api/agent/reset` restores the four synthetic demo orders to their
+  initial state. This changes shared demo data; do not reset while others are
+  using it.
+
+Every model turn is sent through `/v1/chat/completions`, and refund issuance
+locks and rechecks its order row in Postgres. The Next.js dashboard includes
+the **Refund Agent Playground** and links returned request IDs to Gateway
+Traces. The CLI/scenario runner in `reference-agent/` calls these same routes;
+it does not require a local orders database.
 
 ### Evaluation hooks (development/provisioning only)
 
@@ -817,34 +832,29 @@ database errors.
 `GET /health` is unauthenticated and returns `{"status":"ok"}`. This is the
 only health endpoint defined in the gateway.
 
-### Reference-agent HTTP surface
+### Optional local reference-agent web client
 
-The separate `customer-agent` web app exposes:
+The optional local `reference-agent/web.py` client exposes:
 
 * `GET /`: HTML chat interface (`text/html`).
 * `GET /health`: `{"status":"ok"}`.
-* `POST /chat`: JSON body `{"message":"...","session_id":"optional-uuid"}`.
-  `message` is 1..4,000 characters; `session_id` is optional. If omitted,
-  the server creates an ID and keeps a `SupportAgent` in an in-process
-  dictionary. Response:
+* `POST /chat`: JSON body `{"message":"..."}`. The server reads
+  `TOMATO_API_KEY` and `GATEWAY_BASE_URL` from its environment and forwards
+  the request to the authenticated gateway `/api/agent/chat` endpoint. Response:
 
   ```json
   {
-    "session_id": "<uuid>",
-    "message": "Customer-facing answer",
-    "trace_ids": ["<gateway-request-id>"],
-    "tool_calls": ["lookup_order", "check_refund_policy"],
-    "tool_turns": [
-      {"request_id":"<gateway-request-id>","tool_calls":["lookup_order"]}
-    ]
+    "assistant_response": "Customer-facing answer",
+    "redacted_request": "Please check order ORD-1001; phone [REDACTED_PHONE]",
+    "tool_calls": [],
+    "execution_log": [],
+    "trace_ids": ["<gateway-request-id>"]
   }
   ```
 
-  It returns 503 when `TOMATO_API_KEY` is not configured and 502 when the
-  gateway/agent cannot complete the request. Invalid input is FastAPI 422.
-  Agent conversations are in process memory; they are not persisted across
-  process restarts or shared across replicas. The browser's `localStorage`
-  only retains the session ID, not server conversation state.
+  It returns 503 when `TOMATO_API_KEY` is not configured and forwards gateway
+  errors. Invalid input is FastAPI 422. The local web client does not own order
+  storage or run the agent loop.
 
 The Next.js dashboard routes all data requests directly from the browser to
 the gateway.
@@ -924,10 +934,13 @@ Upstash provider consoles. Replace `<...>` placeholders with real identifiers.
 
 ### Reset behavior
 
-Reset sample order rows without deleting the SQLite database file:
+Reset the Postgres demo orders through the authenticated API or the dashboard's
+**Reset Orders** button:
 
 ```powershell
-python reference-agent/orders.py --reset
+Invoke-RestMethod -Method Post `
+  -Uri "http://localhost:8000/api/agent/reset" `
+  -Headers @{ Authorization = "Bearer $env:TOMATO_API_KEY" }
 ```
 
 Reset a single Redis key only after confirming the target:
@@ -950,9 +963,9 @@ python -m pytest gateway\tests reference-agent\tests -q
 python -m ruff check gateway reference-agent
 ```
 
-The gateway API tests use fake routers, sessions, Redis, and embedder objects.
-`reference-agent` order tests use temporary SQLite files. These tests do not
-call paid providers. The live scenario runner is the separate integration
+The gateway API tests use fake routers, sessions, Redis, and embedder objects;
+order-policy tests use synthetic ORM objects without a database. These tests do
+not call paid providers. The live scenario runner is the separate integration
 check in section 8.
 
 ## 8. **End-to-End Verification & Test Suite (Part 5 Execution Guide)**
@@ -1098,13 +1111,13 @@ $env:GATEWAY_BASE_URL = "http://localhost:8000/v1"
 python reference-agent/run_scenarios.py
 ```
 
-The scenario runner executes three multi-turn flows: eligible refund with
-synthetic phone/Aadhaar input, expired refund, and not-yet-delivered order.
-It verifies refund policy outcomes, reads `X-Request-ID` from each SDK raw
-response, waits for `/api/traces` persistence, checks tool-call turns, and
-fails on raw phone/Aadhaar values or missing redaction markers. Trace
-persistence is performed by the gateway response background task; no
-separate trace consumer is needed.
+The scenario runner resets the shared Postgres demo orders, then executes three
+multi-turn flows: eligible refund with synthetic phone/Aadhaar/PAN input,
+expired refund, and not-yet-delivered order. It verifies refund policy
+outcomes, collects the request IDs returned by the gateway agent, waits for
+`/api/traces` persistence, checks tool-call turns, and fails on raw PII or
+missing redaction markers. Trace persistence is performed by the gateway
+response background task; no separate trace consumer is needed.
 
 The local dashboard at `http://localhost:3000` or deployed dashboard asks for
 the team key. Enter the same key in the browser; it is kept in that browser's
@@ -1132,23 +1145,25 @@ the native Python and Next.js runtimes.
    browser uses the shared Vercel origin.
 3. **Initialize the database once.** Run `python -m gateway.db.init_db` from a
    trusted environment using the same Neon `DATABASE_URL`. This creates the
-   `vector` extension and tables and applies migrations. The function does not
-   run DDL during cold start.
+   `vector` extension and platform tables and applies migrations. Gateway
+   startup idempotently creates the `orders` table/index if missing and seeds
+   the four sample orders when it is empty.
 4. **Deploy and confirm routing.** Deploy with `vercel deploy --prod`.
    Top-level rewrites send `/v1/(.*)` and `/api/(.*)` to FastAPI before the
    catch-all routes other paths to Next.js. The Next.js dashboard API calls
    are relative, so browser requests share the same origin and need no CORS
    exception.
 5. **Account for in-process background work.** The gateway function has
-   `maxDuration: 300`; trace writes and eval runs execute in FastAPI
+   `maxDuration: 60`; trace writes and eval runs execute in FastAPI
    `BackgroundTasks` within that invocation. Eval datasets are limited to
    10 items. These tasks are not a durable queue: a function timeout or
    platform termination can interrupt work, so use smaller eval datasets and
    monitor run status.
-6. **Use the reference agent as a client.** The agent is not a Vercel service;
-   run it locally and set `GATEWAY_BASE_URL` to
-   `https://<deployment>.vercel.app/v1`. Provide `TOMATO_API_KEY` only to the
-   agent process, never to a public frontend variable.
+6. **Use the reference agent.** It is deployed in the gateway; use the
+   dashboard's Refund Agent Playground or call `/api/agent/chat`. The CLI and
+   scenario runner can also be run locally with `GATEWAY_BASE_URL` set to
+   `https://<deployment>.vercel.app/v1`. Keep `TOMATO_API_KEY` in the client
+   process and never expose it as a public frontend build variable.
 7. **Inspect operations.** Use `vercel logs <deployment-url>` for gateway
    function logs, Neon for SQL/trace inspection, and Upstash for Redis keys
    and `tomato:traces`. Trace events are written directly to Neon by the

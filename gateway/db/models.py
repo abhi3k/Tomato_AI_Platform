@@ -1,10 +1,12 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -209,3 +211,26 @@ class EvalRun(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class Order(Base):
+    __tablename__ = "orders"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'shipped', 'delivered', 'refunded', 'cancelled')",
+            name="ck_orders_status",
+        ),
+        Index("ix_orders_status", "status"),
+    )
+
+    order_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    customer_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    phone: Mapped[str] = mapped_column(String(32), nullable=False)
+    aadhaar: Mapped[str] = mapped_column(String(20), nullable=False)
+    product: Mapped[str] = mapped_column(String(200), nullable=False)
+    amount_inr: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    order_date: Mapped[date] = mapped_column(Date, nullable=False)
+    delivery_date: Mapped[date | None] = mapped_column(Date)
+    refund_id: Mapped[str | None] = mapped_column(String(36))
+    refunded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

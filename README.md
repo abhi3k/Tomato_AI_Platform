@@ -52,10 +52,11 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:3000`. With `ENABLE_EVAL_HOOKS=true`, create a team key
-using `POST http://localhost:8000/api/eval/team`; use that key in the
-dashboard. Eval datasets accept 1–10 examples so comparisons can finish within
-a serverless function's execution window.
+Open `http://localhost:3000`. With `ENABLE_EVAL_HOOKS=true`, provision a
+development team key with `POST http://localhost:8000/api/eval/team`; enter
+that key in the dashboard. The dashboard does not create API keys.
+Eval datasets accept 1–10 examples so comparisons can finish within a
+serverless function's execution window.
 
 ## Deploy to Vercel in three steps
 
@@ -76,12 +77,25 @@ native Python and Next.js services rather than `@vercel/python` route handlers.
 3. **Initialize and deploy.** Before using the deployment, run
    `python -m gateway.db.init_db` once with the same Neon `DATABASE_URL` in your
    local environment. Then deploy from Vercel or run `vercel deploy`. The
-   gateway function has a 300-second maximum duration; eval work is scheduled
+   gateway function has a 60-second maximum duration; eval work is scheduled
    with FastAPI `BackgroundTasks` and is limited to 10 dataset items.
 
-The reference agent is a separate local CLI/web client; set its
-`GATEWAY_BASE_URL` to `https://<your-deployment>.vercel.app/v1` to exercise the
-deployed gateway. Its SQLite orders database remains local to the agent.
+The reference agent is part of the gateway deployment. Its seeded `orders`
+table lives in the same Neon Postgres database as the platform; gateway startup
+creates the table/index if absent and seeds the four demo orders only when it
+is empty. The dashboard's
+**Refund Agent Playground** uses `GET /api/agent/orders`,
+`POST /api/agent/chat`, and `POST /api/agent/reset`. The tools execute in the
+gateway and every model turn calls its own `/v1/chat/completions` endpoint with
+the team's bearer key. The browser UI and gateway traces therefore work on the
+same Vercel origin without a local SQLite file.
+
+To exercise the same deployed agent from the CLI, set `TOMATO_API_KEY` and
+`GATEWAY_BASE_URL=https://<your-deployment>.vercel.app/v1`, then run
+`python reference-agent/cli.py` or
+`python reference-agent/run_scenarios.py`. The scenario runner resets the
+shared demo orders before testing; do not run it against a shared demo database
+while other users are testing.
 
 ## Semantic cache, limits, and pricing
 

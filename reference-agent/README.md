@@ -1,63 +1,60 @@
-# Tomato reference customer-support agent
+# Tomato reference refund agent
 
-This demo contains a seeded SQLite orders database, an OpenAI-SDK CLI, and a
-small browser chat UI. Every model turn, including tool-call turns, is sent to
-the Tomato gateway. The agent uses synthetic customer details and enforces its
-refund rules again inside the SQLite transaction that issues a refund.
+The refund agent is deployed as part of the FastAPI gateway and the Next.js
+dashboard. Demo orders live in the gateway's Postgres `orders` table; there is
+no local SQLite database. The gateway seeds sample orders when the table is
+empty and exposes authenticated endpoints:
 
-## Configure the gateway and team key
+- `GET /api/agent/orders` lists the demo orders without exposing customer PII.
+- `POST /api/agent/chat` runs the agent and returns the final response, tool
+  results, execution log, and the `/v1/chat/completions` request IDs.
+- `POST /api/agent/reset` restores the demo orders to their initial state.
 
-Create a team key through `POST /api/eval/team` in a development environment
-with `ENABLE_EVAL_HOOKS=true`, then set the returned key and the gateway URL.
-The deployed Vercel origin and local gateway are both supported:
+The refund rules are enforced in the gateway's database tool implementation,
+including a row lock around refund issuance. Each model turn is sent through
+the OpenAI-compatible gateway using the same team API key.
+
+## Dashboard
+
+Open the local dashboard at `http://localhost:3000` or your deployed Vercel
+origin, connect a provisioned team API key, and use **Refund Agent
+Playground**. In development, keys can be provisioned through
+`POST /api/eval/team` with `ENABLE_EVAL_HOOKS=true`; the dashboard only accepts
+an existing key. Production should keep that unauthenticated provisioning hook
+disabled.
+
+The sample prompts cover an eligible refund, an expired refund window, and
+PII redaction. Use **Reset Orders** to repeat the demo. The execution log links
+each agent request directly to its entry in Gateway Traces.
+
+## CLI
+
+From the repository root, set a team key and gateway URL:
 
 ```powershell
 $env:TOMATO_API_KEY = "<team-api-key>"
-$env:GATEWAY_BASE_URL = "https://<your-deployment>.vercel.app/v1"
-# For local development instead:
-# $env:GATEWAY_BASE_URL = "http://localhost:8000/v1"
+$env:GATEWAY_BASE_URL = "http://localhost:8000/v1"
+# For Vercel, use:
+# $env:GATEWAY_BASE_URL = "https://<your-deployment>.vercel.app/v1"
 ```
 
-The agent defaults to `http://localhost:8000/v1` if `GATEWAY_BASE_URL` is
-unset. Keep the API key out of source control and disable
-`ENABLE_EVAL_HOOKS` after provisioning.
-
-## Install and run
-
-From the repository root, install the reference-agent dependencies:
-
-```powershell
-python -m pip install -r reference-agent/requirements.txt
-```
-
-Run the CLI:
+Run the interactive CLI or the end-to-end scenarios:
 
 ```powershell
 python reference-agent/cli.py
+python reference-agent/run_scenarios.py
 ```
 
-Or start the browser UI on port 8500:
+The scenario runner resets the shared demo orders, checks eligible and
+ineligible outcomes, and verifies that tool-call requests appear in Gateway
+Traces and that phone, Aadhaar, and PAN values are redacted. Do not run it
+against a shared demo database while other users are testing.
+
+An optional local browser client can be started with:
 
 ```powershell
 uvicorn web:app --app-dir reference-agent --host 127.0.0.1 --port 8500
 ```
 
-Open `http://localhost:8500`. The SQLite database is created and seeded at the
-default path on first use. Reset only the demo data with:
-
-```powershell
-python reference-agent/orders.py --reset
-```
-
-## Verify refund scenarios and traces
-
-Run three multi-turn refund scenarios against the configured gateway:
-
-```powershell
-python reference-agent/run_scenarios.py
-```
-
-The scenarios exercise an eligible refund, an expired refund window, and an
-undelivered order. One includes synthetic Indian phone and Aadhaar values. The
-script verifies each OpenAI request ID appears in the gateway traces, tool-call
-turns are present, and raw phone/Aadhaar values are absent from stored traces.
+It forwards messages to the gateway; set `TOMATO_API_KEY` and
+`GATEWAY_BASE_URL` in its environment.

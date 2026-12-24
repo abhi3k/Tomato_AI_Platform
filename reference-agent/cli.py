@@ -1,15 +1,11 @@
 import argparse
 import os
-from pathlib import Path
 
 from agent import SupportAgent
-from orders import DEFAULT_DB_PATH, OrderStore
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Tomato customer support CLI")
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
-    parser.add_argument("--model", default=os.getenv("OPENAI_MODEL", "auto"))
     parser.add_argument(
         "--base-url",
         default=os.getenv("GATEWAY_BASE_URL", "http://localhost:8000/v1"),
@@ -18,8 +14,6 @@ def main() -> None:
     try:
         agent = SupportAgent(
             base_url=args.base_url,
-            model=args.model,
-            orders=OrderStore(args.db),
         )
     except ValueError as error:
         parser.error(str(error))

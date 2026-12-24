@@ -6,7 +6,7 @@
       "entrypoint": "gateway.main:app",
       "functions": {
         "gateway/main.py": {
-          "maxDuration": 300
+          "maxDuration": 60
         }
       }
     },

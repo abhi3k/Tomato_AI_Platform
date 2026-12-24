@@ -111,3 +111,20 @@ CREATE TABLE IF NOT EXISTS eval_runs (
 );
 ALTER TABLE eval_runs ADD COLUMN IF NOT EXISTS config JSONB;
 CREATE INDEX IF NOT EXISTS ix_eval_runs_team_created_at ON eval_runs(team_id, created_at);
+
+CREATE TABLE IF NOT EXISTS orders (
+    order_id VARCHAR(32) PRIMARY KEY,
+    customer_name VARCHAR(120) NOT NULL,
+    phone VARCHAR(32) NOT NULL,
+    aadhaar VARCHAR(20) NOT NULL,
+    product VARCHAR(200) NOT NULL,
+    amount_inr INTEGER NOT NULL,
+    status VARCHAR(20) NOT NULL CHECK (
+        status IN ('pending', 'shipped', 'delivered', 'refunded', 'cancelled')
+    ),
+    order_date DATE NOT NULL,
+    delivery_date DATE,
+    refund_id VARCHAR(36),
+    refunded_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS ix_orders_status ON orders(status);

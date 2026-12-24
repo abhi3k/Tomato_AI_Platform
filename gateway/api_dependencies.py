@@ -20,6 +20,12 @@ async def get_team(
     if not separator or scheme.lower() != "bearer" or not api_key.strip():
         raise HTTPException(status_code=401, detail="A valid bearer API key is required")
 
+    return await authenticate_api_key(api_key.strip(), session)
+
+
+async def authenticate_api_key(
+    api_key: str, session: AsyncSession
+) -> AuthenticatedTeam:
     statement = (
         select(Team, ApiKey)
         .join(ApiKey, ApiKey.team_id == Team.id)

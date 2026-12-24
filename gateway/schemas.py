@@ -53,3 +53,8 @@ class EvalRunRequest(BaseModel):
         if self.v1 == self.v2:
             raise ValueError("v1 and v2 must refer to different prompt versions")
         return self
+
+
+class AgentChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    api_key: str = Field(min_length=1, max_length=512)

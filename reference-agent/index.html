@@ -52,8 +52,6 @@
       const input = document.getElementById("message");
       const button = document.getElementById("send");
       const trace = document.getElementById("trace");
-      const storageKey = "tomato-support-session";
-      let sessionId = localStorage.getItem(storageKey);
 
       function addMessage(text, role) {
         const bubble = document.createElement("div");
@@ -75,13 +73,11 @@
           const response = await fetch("/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ message, session_id: sessionId }),
+            body: JSON.stringify({ message }),
           });
           const result = await response.json();
           if (!response.ok) throw new Error(result.detail || "Request failed");
-          sessionId = result.session_id;
-          localStorage.setItem(storageKey, sessionId);
-          addMessage(result.message, "assistant");
+          addMessage(result.assistant_response || result.message, "assistant");
           trace.textContent = `Tools: ${result.tool_calls.join(", ") || "none"} · Traces: ${result.trace_ids.join(", ") || "pending"}`;
         } catch (error) {
           addMessage(`I couldn't reach the support service: ${error.message}`, "assistant");

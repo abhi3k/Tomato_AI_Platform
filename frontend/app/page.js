@@ -132,6 +132,11 @@ export default function Home() {
   const [dataset, setDataset] = useState(
     '[\n  {"input": "What is 2 + 2?", "expected_output": "4"}\n]',
   );
+  const [orders, setOrders] = useState([]);
+  const [agentMessage, setAgentMessage] = useState("");
+  const [agentConversation, setAgentConversation] = useState([]);
+  const [agentError, setAgentError] = useState("");
+  const [agentBusy, setAgentBusy] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const refresh = useCallback(async () => {
@@ -166,6 +171,21 @@ export default function Home() {
     }
   }, [apiKey]);
 
+  const loadAgentOrders = useCallback(async () => {
+    if (!apiKey) return;
+    try {
+      const response = await fetch(`${API_URL}/api/agent/orders`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Could not load demo orders.");
+      setOrders(result.orders || []);
+      setAgentError("");
+    } catch (requestError) {
+      setAgentError(requestError.message || "Could not load demo orders.");
+    }
+  }, [apiKey]);
+
   useEffect(() => {
     const savedKey = window.localStorage.getItem("tomato-api-key") || "";
     setApiKeyDraft(savedKey);
@@ -175,9 +195,10 @@ export default function Home() {
   useEffect(() => {
     if (!apiKey) return undefined;
     refresh();
+    loadAgentOrders();
     const timer = window.setInterval(refresh, 15000);
     return () => window.clearInterval(timer);
-  }, [apiKey, refresh]);
+  }, [apiKey, loadAgentOrders, refresh]);
 
   const selectedRun = runs.find((run) => run.id === selectedRunId);
   const recentSpend = metrics?.spend_by_team?.reduce(
@@ -189,7 +210,59 @@ export default function Home() {
     event.preventDefault();
     const nextKey = apiKeyDraft.trim();
     window.localStorage.setItem("tomato-api-key", nextKey);
+    if (nextKey !== apiKey) setAgentConversation([]);
     setApiKey(nextKey);
+  }
+
+  async function resetDemoOrders() {
+    if (!apiKey) return;
+    setAgentBusy(true);
+    setAgentError("");
+    try {
+      const response = await fetch(`${API_URL}/api/agent/reset`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}` },
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Could not reset demo orders.");
+      setOrders(result.orders || []);
+    } catch (requestError) {
+      setAgentError(requestError.message || "Could not reset demo orders.");
+    } finally {
+      setAgentBusy(false);
+    }
+  }
+
+  async function runRefundAgent(event) {
+    event.preventDefault();
+    if (!apiKey || !agentMessage.trim()) return;
+    const submittedMessage = agentMessage.trim();
+    setAgentBusy(true);
+    setAgentError("");
+    try {
+      const response = await fetch(`${API_URL}/api/agent/chat`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ message: submittedMessage, api_key: apiKey }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "The refund agent failed.");
+      setAgentConversation([
+        {
+          ...result,
+          id: result.trace_ids?.[0] || `turn-${Date.now()}`,
+        },
+      ]);
+      setAgentMessage("");
+      await Promise.all([loadAgentOrders(), refresh()]);
+    } catch (requestError) {
+      setAgentError(requestError.message || "The refund agent failed.");
+    } finally {
+      setAgentBusy(false);
+    }
   }
 
   async function submitPrompt(event) {
@@ -279,8 +352,13 @@ export default function Home() {
           {apiKey && !error ? "Gateway connected" : "Connect an API key"}
         </div>
       </header>
+      <nav className="section-nav" aria-label="Dashboard sections">
+        <a href="#overview">Overview</a>
+        <a href="#refund-agent">Refund Agent</a>
+        <a href="#traces">Gateway Traces</a>
+      </nav>
 
-      <section className="intro">
+      <section className="intro" id="overview">
         <div>
           <p className="eyebrow">OPERATIONS OVERVIEW</p>
           <h1>Your AI, at a glance.</h1>
@@ -305,6 +383,137 @@ export default function Home() {
       </section>
 
       {error && <div className="alert" role="alert">{error}</div>}
+
+      <section className="panel agent-panel" id="refund-agent">
+        <div className="panel-heading">
+          <div>
+            <p className="eyebrow">REFERENCE AGENT</p>
+            <h2>Refund Agent Playground</h2>
+          </div>
+          <button type="button" className="button-secondary" onClick={loadAgentOrders} disabled={!apiKey || agentBusy}>
+            Refresh orders
+          </button>
+        </div>
+        <p className="form-hint">
+          Tool calls run against the shared Postgres demo orders and every model turn goes through this gateway.
+        </p>
+        <p className="form-hint agent-key-hint">
+          The playground uses the team key entered above. API keys are provisioned separately.
+        </p>
+        {agentError && <div className="alert" role="alert">{agentError}</div>}
+        <div className="agent-layout">
+          <div className="agent-orders">
+            <div className="agent-subheading">
+              <h3>Mock orders</h3>
+              <button type="button" className="button-secondary" onClick={resetDemoOrders} disabled={!apiKey || agentBusy}>
+                Reset Orders
+              </button>
+            </div>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr><th>Order</th><th>Product</th><th>Status</th><th>Delivered</th><th>Amount</th></tr>
+                </thead>
+                <tbody>
+                  {orders.map((order) => (
+                    <tr key={order.order_id}>
+                      <td className="mono">{order.order_id}</td>
+                      <td>{order.product}</td>
+                      <td>{order.status}</td>
+                      <td>{order.delivery_date || "—"}</td>
+                      <td>₹{metricValue(order.amount_inr)}</td>
+                    </tr>
+                  ))}
+                  {!orders.length && (
+                    <tr><td className="empty-row" colSpan="5">{apiKey ? "Loading demo orders…" : "Connect a team API key to view orders."}</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div className="agent-chat">
+            <form className="form-card" onSubmit={runRefundAgent}>
+              <h3>Try a refund request</h3>
+              <div className="sample-prompts">
+                <button type="button" className="button-secondary" onClick={() => setAgentMessage("Please check and issue a refund for order ORD-1001. I received it five days ago.")} disabled={agentBusy}>
+                  Eligible refund
+                </button>
+                <button type="button" className="button-secondary" onClick={() => setAgentMessage("Please refund order ORD-1002. It was delivered about six weeks ago.")} disabled={agentBusy}>
+                  Ineligible refund
+                </button>
+                <button type="button" className="button-secondary" onClick={() => setAgentMessage("Please check order ORD-1001 and help with a refund. My phone is 9876543210 and my PAN is ABCDE1234F.")} disabled={agentBusy}>
+                  PII redaction
+                </button>
+              </div>
+              <label htmlFor="agent-message">Customer message</label>
+              <textarea
+                id="agent-message"
+                value={agentMessage}
+                onChange={(event) => setAgentMessage(event.target.value)}
+                disabled={agentBusy}
+                placeholder="Ask about order ORD-1001…"
+                required
+                rows={4}
+              />
+              <button type="submit" disabled={!apiKey || !agentMessage.trim() || agentBusy}>
+                {agentBusy ? "Running agent…" : "Run refund agent"}
+              </button>
+            </form>
+          </div>
+        </div>
+        {agentConversation.length > 0 && (
+          <div className="agent-result">
+            <div className="agent-subheading">
+              <h3>Conversation</h3>
+              <a href="#traces">View requests in Gateway Traces ↓</a>
+            </div>
+            <div className="agent-transcript" aria-live="polite">
+              {agentConversation.map((turn) => (
+                <article className="agent-turn" key={turn.id}>
+                  <div className="agent-chat-message agent-user-message">
+                    <strong>Request</strong>
+                    <p>{turn.redacted_request || "Redacted request unavailable."}</p>
+                  </div>
+                  <div className="agent-chat-message agent-assistant-message">
+                    <strong>Response</strong>
+                    <p>{turn.assistant_response || turn.message}</p>
+                  </div>
+                  <details className="agent-execution-details">
+                    <summary>
+                      Execution details · {(turn.execution_log || []).length} steps
+                    </summary>
+                    <ol className="execution-log">
+                      {(turn.execution_log || []).map((step, stepIndex) => (
+                        <li key={`${step.step}-${stepIndex}`}>
+                          {step.type === "gateway_response" ? (
+                            <>
+                              <strong>Gateway request</strong>
+                              {step.request_id && (
+                                <> · <a href={`#trace-${step.request_id}`} className="mono">{step.request_id}</a></>
+                              )}
+                              {step.tool_calls?.length > 0 && <span> · requested {step.tool_calls.join(", ")}</span>}
+                            </>
+                          ) : (
+                            <>
+                              <strong>{step.name}</strong>
+                              <span> · {step.result?.issued ? "refund issued" : step.result?.reason || step.result?.status || "completed"}</span>
+                            </>
+                          )}
+                        </li>
+                      ))}
+                    </ol>
+                    {(turn.trace_ids || []).length > 0 && (
+                      <p className="form-hint">
+                        {turn.trace_ids.length} gateway request(s) · <a href="#traces">Open trace table</a>
+                      </p>
+                    )}
+                  </details>
+                </article>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
 
       <section className="metric-grid" aria-label="Gateway metrics">
         <article className="metric-card">
@@ -478,7 +687,7 @@ export default function Home() {
               <div>
                 <h3>Version comparison</h3>
                 <p className="form-hint">
-                  Groq and Ollama · JSON validity, exact match, latency, and cost
+                  Groq and Gemini · JSON validity, exact match, latency, and cost
                 </p>
               </div>
               {runs.length > 0 && (
@@ -500,7 +709,7 @@ export default function Home() {
         </div>
       </section>
 
-      <section className="panel trace-panel">
+      <section className="panel trace-panel" id="traces">
         <div className="panel-heading">
           <div>
             <p className="eyebrow">OBSERVABILITY</p>
@@ -523,7 +732,7 @@ export default function Home() {
             </thead>
             <tbody>
               {traces.map((trace) => (
-                <tr key={trace.request_id}>
+                <tr key={trace.request_id} id={`trace-${trace.request_id}`}>
                   <td className="mono">{trace.request_id.slice(0, 8)}</td>
                   <td>
                     <strong>{trace.provider || "—"}</strong>
