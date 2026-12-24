@@ -3,7 +3,7 @@ import logging
 
 from sqlalchemy import text
 
-from .migrations import apply_gateway_migrations
+from .migrations import apply_gateway_migrations, ensure_team_constraint_schema
 from .models import Base
 from .session import create_database_engine
 
@@ -16,6 +16,7 @@ async def initialize_database(database_url: str | None = None) -> None:
         async with engine.begin() as connection:
             await connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
             await connection.run_sync(Base.metadata.create_all)
+        await ensure_team_constraint_schema(engine)
         await apply_gateway_migrations(engine)
         logger.info("Tomato gateway database schema is initialized")
     finally:

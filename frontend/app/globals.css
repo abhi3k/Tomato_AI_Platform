@@ -434,6 +434,14 @@ h3 {
   background: #80ae65;
 }
 
+.spend-track i.spend-warning {
+  background: #d7951e;
+}
+
+.spend-track i.spend-danger {
+  background: var(--red);
+}
+
 .spend-total {
   display: flex;
   justify-content: space-between;

@@ -153,7 +153,7 @@ files. Generated Python bytecode, pytest/Ruff caches, and `.git` are omitted.
 | `gateway/db/models.py` | SQLAlchemy models `Team`, `ApiKey`, `Prompt`, `SemanticCache`, `Trace`, `EvalRun`, and `Order`; PostgreSQL JSONB and pgvector types/indexes. |
 | `gateway/db/init.sql` | Idempotent schema SQL, `vector` extension, indexes, and compatibility `ALTER TABLE` statements, including the Postgres `orders` table; can be applied manually. |
 | `gateway/db/init_db.py` | `python -m gateway.db.init_db` creates the extension/tables and applies migrations for Neon or another configured PostgreSQL database. |
-| `gateway/db/migrations.py` | `apply_gateway_migrations`; additive `ALTER`/index updates and migration to `vector(768)`. Invoked by the explicit initializer, not on every application startup. |
+| `gateway/db/migrations.py` | `apply_gateway_migrations` applies additive schema migrations through the explicit initializer; `ensure_team_constraint_schema` checks team limit columns at startup and runs DDL only when a mismatch is found. |
 | `gateway/db/session.py` | `create_database_engine` normalizes PostgreSQL TLS URLs and creates a pre-ping async engine with a 5-connection pool plus 5 overflow; `get_db_session` yields request sessions. |
 | `gateway/requirements.txt` | Lightweight gateway dependencies: FastAPI, OpenAI SDK, SQLAlchemy/asyncpg, pgvector, Redis, httpx, jsonschema, and Uvicorn. No Torch or local embedding packages. |
 | `gateway/tests/*` | API contract/dependency stubs, cache, eval scoring, guardrail, registry/analytics, and router tests. These are unit/API tests with fakes; they do not prove external provider availability. |
@@ -222,13 +222,13 @@ values, and status `completed`.
    `insufficient_quota` / `budget_exceeded` error. RPM errors use
    `rate_limit_error` / `rate_limit_exceeded` and include `Retry-After`.
    Redis errors are reported as HTTP 503.
-4. **Input guardrails and PII masking.** `chat_completions` copies the Pydantic
-   payload and replaces `messages` with `redact_pii(body.messages)` before
-   provider routing. `find_blocked_topic` checks the original `body.messages`
-   (not the redacted copy) against `team.blocked_topics`; a match returns HTTP
-   400 before embeddings/provider calls. Trace request data is redacted before
-   publication. The Gemini embedding request receives JSON generated from the
-   already-redacted `payload["messages"]`.
+4. **Input guardrails and PII masking.** `find_blocked_topic` checks original
+   user messages against `team.blocked_topics` before PII redaction. A match
+   returns HTTP 400 with an OpenAI-style `invalid_request_error` and code
+   `blocked_topic`. Allowed messages are then redacted before provider routing;
+   trace request data is redacted before publication. The Gemini embedding
+   request receives JSON generated from the already-redacted
+   `payload["messages"]`.
 5. **JSON-schema request setup.** If `response_format.type` is `json_schema`,
    `requested_json_schema` checks that the nested `schema` is an object and
    validates the schema definition. Invalid schema configuration returns HTTP
@@ -593,14 +593,16 @@ HTTP error status; eval provider calls are not traced here.
 
 ### PostgreSQL schema
 
-`gateway/db/init.sql` enables `vector` and creates the tables below. UUIDs use
+`gateway/db/init.sql` enables `vector` and creates the tables below. Database initialization applies the full idempotent migration set. Gateway
+startup checks team-constraint columns and applies DDL only if a column or
+constraint is missing or mismatched, retaining existing team data. UUIDs use
 `gen_random_uuid()` defaults. `TIMESTAMPTZ` defaults to `now()` where shown.
 There are no ORM relationship properties; the foreign keys are declared on
 the columns.
 
 | Table | Columns (type; constraints/defaults) | Indexes and foreign keys |
 |---|---|---|
-| `teams` | `id UUID PK`; `name VARCHAR(120) NOT NULL UNIQUE`; `default_policy VARCHAR(20) NOT NULL DEFAULT 'cheapest'`; `rpm INTEGER NULL`; `budget_inr NUMERIC(12,2) NULL`; `token_budget INTEGER NULL`; `spent_inr NUMERIC(18,6) NOT NULL DEFAULT 0`; `spent_tokens INTEGER NOT NULL DEFAULT 0`; `blocked_topics JSONB NOT NULL DEFAULT []`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` | Unique index backing `name`; referenced by `api_keys`, `prompts`, `semantic_cache`, `eval_runs`; nullable reference from `traces`. |
+| `teams` | `id UUID PK`; `name VARCHAR(120) NOT NULL UNIQUE`; `default_policy VARCHAR(20) NOT NULL DEFAULT 'cheapest'`; `rpm INTEGER NULL DEFAULT 60`; `budget_inr NUMERIC(18,6) NULL`; `token_budget INTEGER NULL`; `spent_inr NUMERIC(18,6) NOT NULL DEFAULT 0`; `spent_tokens INTEGER NOT NULL DEFAULT 0`; `blocked_topics JSONB NOT NULL DEFAULT []`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` | Unique index backing `name`; referenced by `api_keys`, `prompts`, `semantic_cache`, `eval_runs`; nullable reference from `traces`. |
 | `api_keys` | `id UUID PK`; `team_id UUID NOT NULL`; `name VARCHAR(120) NOT NULL`; `key_hash VARCHAR(128) NOT NULL UNIQUE`; `rpm INTEGER NULL`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`; `expires_at TIMESTAMPTZ NULL` | `team_id -> teams.id ON DELETE CASCADE`; `ix_api_keys_team_id`; unique key hash. |
 | `prompts` | `id UUID PK`; `team_id UUID NOT NULL`; `name VARCHAR(200) NOT NULL`; `content TEXT NOT NULL`; `version INTEGER NOT NULL DEFAULT 1`; `active BOOLEAN NOT NULL DEFAULT false`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`; `updated_at TIMESTAMPTZ NOT NULL DEFAULT now()` | `team_id -> teams.id ON DELETE CASCADE`; `ix_prompts_team_name(team_id,name)`; unique `uq_prompts_team_name_version(team_id,name,version)`; partial unique `uq_prompts_active(team_id,name) WHERE active`. |
 | `semantic_cache` | `id UUID PK`; `team_id UUID NOT NULL`; `cache_key VARCHAR(512) NOT NULL`; `query TEXT NOT NULL`; `entity_ids JSONB NOT NULL DEFAULT []`; `response TEXT NOT NULL`; `embedding vector(768) NOT NULL`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`; `expires_at TIMESTAMPTZ NULL` | `team_id -> teams.id ON DELETE CASCADE`; `ix_semantic_cache_team_id`; HNSW `ix_semantic_cache_embedding` using `vector_cosine_ops`. |
@@ -610,9 +612,12 @@ the columns.
 The `updated_at` model column uses SQLAlchemy's Python-side `onupdate=func.now()`;
 the initialization SQL does not install a PostgreSQL trigger. Run
 `python -m gateway.db.init_db` with `DATABASE_URL` to create the extension and
-tables and apply idempotent migrations. Gateway startup does not mutate the
-schema. `init.sql` remains available for manually initializing a PostgreSQL
-database.
+tables and apply idempotent migrations. Run it against the same database used
+by the gateway before deployment; repeated DDL during application startup can
+invalidate prepared plans held by other pooled or serverless connections.
+Startup performs only a conditional team-constraint schema check (and disposes
+its local pool if it had to change the schema). `init.sql` remains available
+for manually initializing a PostgreSQL database.
 
 ### Redis inventory
 
@@ -761,8 +766,10 @@ it does not require a local orders database.
 ```
 
 All fields are optional; `default_policy` defaults to `cheapest` and is one of
-`cheapest`, `fastest`, `best_quality`. `rpm` and `budget_inr` must be positive
-when supplied; `token_budget` must be a positive integer. Response is
+`cheapest`, `fastest`, `best_quality`. Omitted `rpm` defaults to 60; an
+explicit `null` RPM disables the team RPM cap. `budget_inr` may be zero or
+positive; `null` means unlimited and zero rejects requests immediately.
+`token_budget` must be a positive integer. Response is
 `200 {"api_key":"tomato_..."}`. Storage errors return 503; disabled hook
 returns 404.
 
@@ -850,9 +857,21 @@ range 1..720. Returns:
   "error_rate": 0,
   "cache_hit_rate": 0,
   "total_spend_inr": "0",
-  "spend_by_team": [{"team_id":"<uuid>","spend_inr":"0"}]
+  "spend_by_team": [{
+    "team_id":"<uuid>",
+    "team_name":"<team>",
+    "spent_inr":"0",
+    "budget_inr":null,
+    "remaining_inr":null,
+    "utilization_pct":null
+  }]
 }
 ```
+
+`spend_by_team` reports the authenticated team's lifetime `spent_inr` and
+allocated budget; `total_spend_inr` remains spend within `window_hours`.
+Remaining budget is clamped to zero. Utilization is `null` for an unlimited or
+zero-value budget.
 
 `GET /api/traces?limit=50` is team-key authenticated; limit is 1..100.
 Response: `{"traces":[...]}`. Each trace contains `request_id`, `provider`,
@@ -905,7 +924,8 @@ the gateway.
    ```
 
    This creates the vector extension/tables and applies migrations. It is
-   safe to rerun; gateway startup does not mutate the schema.
+   safe to rerun. Gateway startup only applies team-constraint DDL if its
+   schema check finds a missing or mismatched column.
 3. Start the gateway in one terminal and the frontend in another:
 
    ```powershell

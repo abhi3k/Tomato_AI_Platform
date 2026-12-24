@@ -189,10 +189,9 @@ def test_eval_run_persists_config_and_schedules_background_job(
 
 def test_analytics_summary_and_trace_listing_are_team_scoped(api_client: Any) -> None:
     client, session, _redis, team = api_client
-    session.execute_values = [
-        FakeResult((2, 120.0, 300.0, 1, 1, Decimal("0.04"))),
-        FakeResult(rows=[(team.id, Decimal("0.04"))]),
-    ]
+    team.spent_inr = Decimal("12.450000")
+    team.budget_inr = Decimal("1000.000000")
+    session.execute_values = [FakeResult((2, 120.0, 300.0, 1, 1, Decimal("0.04")))]
     trace = Trace(
         request_id=uuid.uuid4(),
         team_id=team.id,
@@ -220,8 +219,29 @@ def test_analytics_summary_and_trace_listing_are_team_scoped(api_client: Any) ->
     assert summary.json()["error_rate"] == 0.5
     assert summary.json()["cache_hit_rate"] == 0.5
     assert summary.json()["spend_by_team"][0]["team_id"] == str(team.id)
+    assert summary.json()["spend_by_team"][0] == {
+        "team_id": str(team.id),
+        "team_name": team.name,
+        "spent_inr": "12.450000",
+        "budget_inr": "1000.000000",
+        "remaining_inr": "987.550000",
+        "utilization_pct": 1.25,
+    }
     assert traces.status_code == 200
     assert traces.json()["traces"][0]["request_id"] == str(trace.request_id)
     assert traces.json()["traces"][0]["prompt_tokens"] == 3
     assert traces.json()["traces"][0]["completion_tokens"] == 1
     assert traces.json()["traces"][0]["total_tokens"] == 4
+
+    team.budget_inr = Decimal("0")
+    session.execute_values = [FakeResult((0, None, None, 0, 0, Decimal("0")))]
+    zero_budget = client.get("/api/metrics/summary")
+    assert zero_budget.json()["spend_by_team"][0]["remaining_inr"] == "0"
+    assert zero_budget.json()["spend_by_team"][0]["utilization_pct"] is None
+
+    team.budget_inr = None
+    session.execute_values = [FakeResult((0, None, None, 0, 0, Decimal("0")))]
+    unlimited_budget = client.get("/api/metrics/summary")
+    assert unlimited_budget.json()["spend_by_team"][0]["budget_inr"] is None
+    assert unlimited_budget.json()["spend_by_team"][0]["remaining_inr"] is None
+    assert unlimited_budget.json()["spend_by_team"][0]["utilization_pct"] is None

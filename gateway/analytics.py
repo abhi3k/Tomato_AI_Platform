@@ -38,11 +38,6 @@ async def metrics_summary(
                 ).where(Trace.team_id == team_id, Trace.created_at >= since)
             )
         ).one()
-        spend_rows = await session.execute(
-            select(Trace.team_id, func.coalesce(func.sum(Trace.cost_inr), 0))
-            .where(Trace.team_id == team_id, Trace.created_at >= since)
-            .group_by(Trace.team_id)
-        )
     except SQLAlchemyError as error:
         logger.exception("Could not calculate analytics summary")
         raise HTTPException(
@@ -51,6 +46,21 @@ async def metrics_summary(
 
     requests, p50, p95, errors, cache_hits, spend = summary
     requests = int(requests or 0)
+    team = authenticated.team
+    spent_inr = Decimal(str(team.spent_inr or 0))
+    budget_inr = (
+        Decimal(str(team.budget_inr)) if team.budget_inr is not None else None
+    )
+    remaining_inr = (
+        max(Decimal("0"), budget_inr - spent_inr)
+        if budget_inr is not None
+        else None
+    )
+    utilization_pct = (
+        round(float(spent_inr / budget_inr * 100), 2)
+        if budget_inr is not None and budget_inr > 0
+        else None
+    )
     return {
         "window_hours": window_hours,
         "total_requests": requests,
@@ -60,8 +70,16 @@ async def metrics_summary(
         "cache_hit_rate": (int(cache_hits or 0) / requests) if requests else 0,
         "total_spend_inr": str(spend or Decimal("0")),
         "spend_by_team": [
-            {"team_id": str(row[0]), "spend_inr": str(row[1] or Decimal("0"))}
-            for row in spend_rows
+            {
+                "team_id": str(team.id),
+                "team_name": team.name,
+                "spent_inr": str(spent_inr),
+                "budget_inr": str(budget_inr) if budget_inr is not None else None,
+                "remaining_inr": (
+                    str(remaining_inr) if remaining_inr is not None else None
+                ),
+                "utilization_pct": utilization_pct,
+            }
         ],
     }
 

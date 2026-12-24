@@ -30,6 +30,19 @@ function spendValue(value) {
   })}`;
 }
 
+function exactSpendValue(value) {
+  const amount = Number(value);
+  return `₹${(Number.isFinite(amount) ? amount : 0).toFixed(4)}`;
+}
+
+function allocatedBudgetValue(value) {
+  const amount = Number(value);
+  return `₹${(Number.isFinite(amount) ? amount : 0).toLocaleString("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
 function promptPreview(request) {
   const messages = request?.messages;
   const lastMessage = Array.isArray(messages) ? messages[messages.length - 1] : null;
@@ -218,11 +231,6 @@ export default function Home() {
   }, [apiKey, loadAgentOrders, refresh]);
 
   const selectedRun = runs.find((run) => run.id === selectedRunId);
-  const recentSpend = metrics?.spend_by_team?.reduce(
-    (total, team) => total + Number(team.spend_inr || 0),
-    0,
-  );
-
   function saveApiKey(event) {
     event.preventDefault();
     const nextKey = apiKeyDraft.trim();
@@ -560,8 +568,8 @@ export default function Home() {
         </article>
         <article className="metric-card metric-card-accent">
           <span className="metric-label">Spend · 24h</span>
-          <strong>{spendValue(recentSpend ?? metrics?.total_spend_inr)}</strong>
-          <span className="metric-foot">{spendValue(metrics?.total_spend_inr)} total for this team</span>
+          <strong>{spendValue(metrics?.total_spend_inr)}</strong>
+          <span className="metric-foot">Current 24-hour window</span>
         </article>
       </section>
 
@@ -582,20 +590,51 @@ export default function Home() {
               <p className="eyebrow">BILLING</p>
               <h2>Spend by team</h2>
             </div>
-            <span className="pill">Last 24h</span>
+            <span className="pill">Lifetime budget usage</span>
           </div>
           {(metrics?.spend_by_team || []).length ? (
             <div className="spend-list">
               {metrics.spend_by_team.map((team) => {
-                const amount = Number(team.spend_inr || 0);
-                const share = recentSpend ? (amount / recentSpend) * 100 : 0;
+                const amount = Number(team.spent_inr || 0);
+                const budget = team.budget_inr == null ? null : Number(team.budget_inr);
+                const utilization = team.utilization_pct == null
+                  ? null
+                  : Number(team.utilization_pct);
+                const zeroBudget = budget === 0;
+                const tone = budget === null
+                  ? ""
+                  : zeroBudget || utilization >= 100
+                    ? "spend-danger"
+                    : utilization > 80
+                      ? "spend-warning"
+                      : "";
+                const fillWidth = budget === null
+                  ? 0
+                  : zeroBudget
+                    ? 100
+                    : Math.min(Math.max(utilization || 0, 0), 100);
                 return (
                   <div className="spend-item" key={team.team_id}>
                     <div className="spend-item-label">
-                      <span title={team.team_id}>Team {team.team_id.slice(0, 8)}</span>
-                      <b>{spendValue(amount)}</b>
+                      <span title={team.team_id}>{team.team_name || `Team ${team.team_id.slice(0, 8)}`}</span>
+                      <b>
+                        {budget === null
+                          ? `${exactSpendValue(amount)} (No limit)`
+                          : `${exactSpendValue(amount)} / ${allocatedBudgetValue(budget)} (${utilization === null ? "—" : `${utilization.toLocaleString("en-IN", { maximumFractionDigits: 2 })}%`})`}
+                      </b>
                     </div>
-                    <div className="score-track spend-track"><i style={{ width: `${share}%` }} /></div>
+                    {budget !== null && (
+                      <div
+                        className="score-track spend-track"
+                        role="progressbar"
+                        aria-label={`${team.team_name || "Team"} budget utilization`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={zeroBudget ? 100 : Math.min(Math.max(utilization || 0, 0), 100)}
+                      >
+                        <i className={tone} style={{ width: `${fillWidth}%` }} />
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -604,7 +643,7 @@ export default function Home() {
             <div className="chart-empty">Spend breakdown will appear after requests.</div>
           )}
           <div className="spend-total">
-            <span>Total spend</span>
+            <span>Spend in selected window</span>
             <strong>{spendValue(metrics?.total_spend_inr)}</strong>
           </div>
         </article>

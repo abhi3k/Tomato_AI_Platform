@@ -39,8 +39,8 @@ class Team(Base):
     default_policy: Mapped[str] = mapped_column(
         String(20), nullable=False, server_default=text("'cheapest'")
     )
-    rpm: Mapped[int | None] = mapped_column(Integer)
-    budget_inr: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    rpm: Mapped[int | None] = mapped_column(Integer, server_default=text("60"))
+    budget_inr: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
     token_budget: Mapped[int | None] = mapped_column(Integer)
     spent_inr: Mapped[Decimal] = mapped_column(
         Numeric(18, 6), nullable=False, server_default=text("0")

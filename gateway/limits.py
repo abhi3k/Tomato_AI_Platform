@@ -24,10 +24,14 @@ return {1, ttl}
 """
 
 BUDGET_SCRIPT = """
-redis.call('HSETNX', KEYS[1], 'spent_inr', ARGV[3])
-redis.call('HSETNX', KEYS[1], 'spent_tokens', ARGV[4])
-local spent = tonumber(redis.call('HGET', KEYS[1], 'spent_inr') or '0')
-local spent_tokens = tonumber(redis.call('HGET', KEYS[1], 'spent_tokens') or '0')
+local postgres_spent = tonumber(ARGV[3]) or 0
+local postgres_spent_tokens = tonumber(ARGV[4]) or 0
+local redis_spent = tonumber(redis.call('HGET', KEYS[1], 'spent_inr') or '0')
+local redis_spent_tokens = tonumber(redis.call('HGET', KEYS[1], 'spent_tokens') or '0')
+local spent = math.max(redis_spent, postgres_spent)
+local spent_tokens = math.max(redis_spent_tokens, postgres_spent_tokens)
+redis.call('HSET', KEYS[1], 'spent_inr', tostring(spent))
+redis.call('HSET', KEYS[1], 'spent_tokens', tostring(spent_tokens))
 local budget_inr = tonumber(ARGV[1])
 local token_budget = tonumber(ARGV[2])
 if budget_inr and spent >= budget_inr then

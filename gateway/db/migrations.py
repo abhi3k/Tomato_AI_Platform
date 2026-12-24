@@ -1,20 +1,145 @@
+from collections.abc import Mapping
+from typing import Any
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
+
+
+def _default_matches(column: Mapping[str, Any], expected: str) -> bool:
+    default = str(column.get("column_default") or "")
+    for cast in ("::integer", "::int4", "::numeric", "::jsonb"):
+        default = default.replace(cast, "")
+    return default.strip(" ()") == expected
+
+
+async def ensure_team_constraint_schema(engine: AsyncEngine) -> bool:
+    schema_changed = False
+    async with engine.begin() as connection:
+        result = await connection.execute(
+            text(
+                "SELECT column_name, data_type, numeric_scale, is_nullable, "
+                "column_default FROM information_schema.columns "
+                "WHERE table_schema = current_schema() "
+                "AND table_name = 'teams'"
+            )
+        )
+        columns = {row["column_name"]: row for row in result.mappings()}
+        if not columns:
+            raise RuntimeError(
+                "The teams table is missing; initialize the database before startup"
+            )
+
+        if "rpm" not in columns:
+            await connection.execute(
+                text(
+                    "ALTER TABLE teams ADD COLUMN rpm INTEGER "
+                    "DEFAULT 60"
+                )
+            )
+            schema_changed = True
+        else:
+            if not _default_matches(columns["rpm"], "60"):
+                await connection.execute(
+                    text("ALTER TABLE teams ALTER COLUMN rpm SET DEFAULT 60")
+                )
+                schema_changed = True
+            if columns["rpm"]["is_nullable"] != "YES":
+                await connection.execute(
+                    text("ALTER TABLE teams ALTER COLUMN rpm DROP NOT NULL")
+                )
+                schema_changed = True
+
+        if "budget_inr" not in columns:
+            await connection.execute(
+                text("ALTER TABLE teams ADD COLUMN budget_inr NUMERIC(18, 6)")
+            )
+            schema_changed = True
+        elif columns["budget_inr"]["is_nullable"] != "YES":
+            await connection.execute(
+                text("ALTER TABLE teams ALTER COLUMN budget_inr DROP NOT NULL")
+            )
+            schema_changed = True
+
+        if "blocked_topics" not in columns:
+            await connection.execute(
+                text(
+                    "ALTER TABLE teams ADD COLUMN blocked_topics "
+                    "JSONB NOT NULL DEFAULT '[]'::jsonb"
+                )
+            )
+            schema_changed = True
+        else:
+            if not _default_matches(columns["blocked_topics"], "'[]'"):
+                await connection.execute(
+                    text(
+                        "ALTER TABLE teams ALTER COLUMN blocked_topics "
+                        "SET DEFAULT '[]'::jsonb"
+                    )
+                )
+                schema_changed = True
+            if columns["blocked_topics"]["is_nullable"] == "YES":
+                await connection.execute(
+                    text(
+                        "UPDATE teams SET blocked_topics = '[]'::jsonb "
+                        "WHERE blocked_topics IS NULL"
+                    )
+                )
+                await connection.execute(
+                    text(
+                        "ALTER TABLE teams ALTER COLUMN blocked_topics SET NOT NULL"
+                    )
+                )
+                schema_changed = True
+
+        if "spent_inr" not in columns:
+            await connection.execute(
+                text(
+                    "ALTER TABLE teams ADD COLUMN spent_inr "
+                    "NUMERIC(18, 6) NOT NULL DEFAULT 0"
+                )
+            )
+            schema_changed = True
+        else:
+            if not _default_matches(columns["spent_inr"], "0"):
+                await connection.execute(
+                    text("ALTER TABLE teams ALTER COLUMN spent_inr SET DEFAULT 0")
+                )
+                schema_changed = True
+            if columns["spent_inr"]["is_nullable"] == "YES":
+                await connection.execute(
+                    text("UPDATE teams SET spent_inr = 0 WHERE spent_inr IS NULL")
+                )
+                await connection.execute(
+                    text("ALTER TABLE teams ALTER COLUMN spent_inr SET NOT NULL")
+                )
+                schema_changed = True
+
+        for column_name in ("budget_inr", "spent_inr"):
+            column = columns.get(column_name)
+            if column is not None and (
+                column["data_type"] != "numeric" or column["numeric_scale"] != 6
+            ):
+                await connection.execute(
+                    text(
+                        f"ALTER TABLE teams ALTER COLUMN {column_name} "
+                        "TYPE NUMERIC(18, 6) "
+                        f"USING {column_name}::NUMERIC(18, 6)"
+                    )
+                )
+                schema_changed = True
+
+    if schema_changed:
+        await engine.dispose()
+    return schema_changed
 
 
 async def apply_gateway_migrations(engine: AsyncEngine) -> None:
     statements = (
         "ALTER TABLE teams ADD COLUMN IF NOT EXISTS default_policy "
         "VARCHAR(20) NOT NULL DEFAULT 'cheapest'",
-        "ALTER TABLE teams ADD COLUMN IF NOT EXISTS rpm INTEGER",
-        "ALTER TABLE teams ADD COLUMN IF NOT EXISTS budget_inr NUMERIC(12, 2)",
         "ALTER TABLE teams ADD COLUMN IF NOT EXISTS token_budget INTEGER",
-        "ALTER TABLE teams ADD COLUMN IF NOT EXISTS spent_inr "
-        "NUMERIC(18, 6) NOT NULL DEFAULT 0",
         "ALTER TABLE teams ADD COLUMN IF NOT EXISTS spent_tokens "
         "INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE teams ADD COLUMN IF NOT EXISTS blocked_topics "
-        "JSONB NOT NULL DEFAULT '[]'::jsonb",
         "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS rpm INTEGER",
         "ALTER TABLE prompts ADD COLUMN IF NOT EXISTS active "
         "BOOLEAN NOT NULL DEFAULT false",

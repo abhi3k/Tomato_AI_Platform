@@ -114,8 +114,10 @@ upgrade from a different vector size clears incompatible cache entries.
 
 Redis stores per-key RPM counters and per-team token/spend totals. Team limits
 use `budget_inr` and the optional `token_budget`; both totals are also persisted
-on the `teams` row. Streamed requests ask the provider to include final usage
-counts and estimate tokens only if the provider omits them.
+on the `teams` row. Missing team RPM defaults to 60; a null INR budget is
+unlimited and a zero budget blocks requests. The dashboard reports lifetime
+spend against the allocated budget. Streamed requests ask the provider to
+include final usage counts and estimate tokens only if the provider omits them.
 
 The configured rate card is in `gateway/pricing.py`; rates are INR per million
 tokens and costs are rounded to six decimal places. `MODEL_PRICING_INR_PER_1M`

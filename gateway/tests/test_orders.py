@@ -87,9 +87,15 @@ def test_gateway_startup_creates_orders_schema_before_seeding(
     async def create_schema(_engine: FakeEngine) -> None:
         events.append("schema")
 
+    async def create_team_constraint_schema(_engine: FakeEngine) -> None:
+        events.append("team_schema")
+
     async def seed(_session_factory: object) -> None:
         events.append("seed")
 
+    monkeypatch.setattr(
+        gateway_main, "ensure_team_constraint_schema", create_team_constraint_schema
+    )
     monkeypatch.setattr(
         gateway_main, "ensure_orders_schema", create_schema
     )
@@ -101,7 +107,7 @@ def test_gateway_startup_creates_orders_schema_before_seeding(
 
     asyncio.run(run_lifespan())
 
-    assert events == ["schema", "seed"]
+    assert events == ["team_schema", "schema", "seed"]
 
 
 def test_seeded_demo_orders_cover_refund_states() -> None:

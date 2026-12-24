@@ -161,6 +161,12 @@ class FakeRedis:
             usage = self.hashes.setdefault(key, {})
             usage.setdefault("spent_inr", Decimal(str(args[3])))
             usage.setdefault("spent_tokens", int(args[4]))
+            usage["spent_inr"] = max(
+                Decimal(str(usage["spent_inr"])), Decimal(str(args[3]))
+            )
+            usage["spent_tokens"] = max(
+                int(usage["spent_tokens"]), int(args[4])
+            )
             budget = Decimal(str(args[1])) if args[1] else None
             token_budget = int(args[2]) if args[2] else None
             spent = Decimal(str(usage["spent_inr"]))
@@ -214,6 +220,7 @@ def override_chat_dependencies(
     rpm: int | None = None,
     budget_inr: Decimal | None = None,
     blocked_topics: list[str] | None = None,
+    spent_inr: Decimal = Decimal("0"),
 ) -> tuple[FakeSession, FakeRedis, StubRouter]:
     fake_session = session or FakeSession()
     fake_redis = redis or FakeRedis()
@@ -227,7 +234,7 @@ def override_chat_dependencies(
             "rpm": None,
             "budget_inr": budget_inr,
             "token_budget": None,
-            "spent_inr": Decimal("0"),
+            "spent_inr": spent_inr,
             "spent_tokens": 0,
             "blocked_topics": blocked_topics or [],
         },
@@ -290,6 +297,25 @@ def test_eval_team_returns_key_and_stores_optional_policy_data(
     assert len(api_key.key_hash) == 64
 
 
+def test_eval_team_defaults_rpm_and_accepts_zero_budget(monkeypatch: Any) -> None:
+    monkeypatch.setenv("ENABLE_EVAL_HOOKS", "true")
+    session = FakeSession()
+    app.dependency_overrides[get_db_session] = lambda: session
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/eval/team", json={"budget_inr": 0})
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert set(response.json()) == {"api_key"}
+    team = next(entity for entity in session.entities if isinstance(entity, Team))
+    assert team.rpm == 60
+    assert team.budget_inr == 0
+    assert team.blocked_topics == []
+    assert team.spent_inr == 0
+
+
 @pytest.mark.asyncio
 async def test_bearer_auth_looks_up_api_key_hash_and_team() -> None:
     from gateway.main import get_team
@@ -309,6 +335,62 @@ async def test_bearer_auth_looks_up_api_key_hash_and_team() -> None:
     assert authenticated.team is team
     assert authenticated.api_key is api_key
     assert session.statements
+
+
+@pytest.mark.asyncio
+async def test_bearer_auth_retries_once_after_invalid_asyncpg_statement_plan() -> None:
+    from asyncpg.exceptions import InvalidCachedStatementError
+    from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_dbapi
+    from sqlalchemy.exc import NotSupportedError
+
+    from gateway.main import get_team
+    from gateway.security import hash_api_key
+
+    class FakeEngine:
+        def __init__(self) -> None:
+            self.dispose_calls = 0
+
+        async def dispose(self) -> None:
+            self.dispose_calls += 1
+
+    class StalePlanSession(FakeSession):
+        def __init__(self, auth_row: tuple[Any, Any]) -> None:
+            super().__init__(auth_row=auth_row)
+            self.calls = 0
+            self.rollbacks = 0
+            self.bind = FakeEngine()
+
+        async def execute(self, statement: Any) -> Any:
+            self.calls += 1
+            if self.calls == 1:
+                adapted_error = (
+                    AsyncAdapt_asyncpg_dbapi.InvalidCachedStatementError("stale plan")
+                )
+                adapted_error.__cause__ = InvalidCachedStatementError("stale plan")
+                raise NotSupportedError(
+                    str(statement), {}, adapted_error
+                )
+            return await super().execute(statement)
+
+        async def rollback(self) -> None:
+            self.rollbacks += 1
+
+    team = Team(id=uuid.uuid4(), name="recovered-auth-team")
+    api_key = ApiKey(
+        id=uuid.uuid4(),
+        team_id=team.id,
+        name="test",
+        key_hash=hash_api_key("secret-key"),
+    )
+    session = StalePlanSession((team, api_key))
+
+    authenticated = await get_team("Bearer secret-key", session)
+
+    assert authenticated.team is team
+    assert authenticated.api_key is api_key
+    assert session.calls == 2
+    assert session.rollbacks == 1
+    assert session.bind.dispose_calls == 1
 
 
 def test_chat_completion_returns_openai_json(monkeypatch: Any) -> None:
@@ -486,8 +568,66 @@ def test_chat_completion_rejects_exhausted_team_budget() -> None:
         app.dependency_overrides.clear()
 
     assert response.status_code == 429
+    assert response.json()["error"]["message"] == "Team INR budget exceeded"
     assert response.json()["error"]["type"] == "insufficient_quota"
     assert response.json()["error"]["code"] == "budget_exceeded"
+
+
+def test_chat_completion_enforces_zero_inr_budget() -> None:
+    _session, _redis, router = override_chat_dependencies(
+        budget_inr=Decimal("0")
+    )
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 429
+    assert response.json() == {
+        "error": {
+            "message": "Team INR budget exceeded",
+            "type": "insufficient_quota",
+            "code": "budget_exceeded",
+        }
+    }
+    assert not router.payloads
+
+
+def test_chat_completion_checks_persisted_spend_when_redis_is_behind() -> None:
+    _session, redis, router = override_chat_dependencies(
+        budget_inr=Decimal("10"),
+        spent_inr=Decimal("10"),
+    )
+    authenticated = app.dependency_overrides[get_team]()
+    usage_key = f"tomato:usage:{authenticated.team.id}"
+    redis.hashes[usage_key] = {"spent_inr": Decimal("0"), "spent_tokens": 0}
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "tools": [{"type": "function", "function": {"name": "lookup"}}],
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 429
+    assert redis.hashes[usage_key]["spent_inr"] == Decimal("10")
+    assert not router.payloads
 
 
 def test_chat_completion_rejects_exhausted_team_token_budget() -> None:
@@ -649,9 +789,38 @@ def test_blocked_topic_returns_400_and_still_publishes_trace() -> None:
         app.dependency_overrides.clear()
 
     assert response.status_code == 400
+    assert response.json() == {
+        "error": {
+            "message": "Request violates team blocked-topics policy",
+            "type": "invalid_request_error",
+            "code": "blocked_topic",
+        }
+    }
     assert not router.payloads
     assert len(redis.events) == 1
     assert redis.events[0][1]["status"] == "error"
+
+
+def test_blocked_topic_is_checked_before_pii_redaction() -> None:
+    _, _, router = override_chat_dependencies(blocked_topics=["9876543210"])
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "model": "auto",
+                    "messages": [
+                        {"role": "user", "content": "My phone number is 9876543210"}
+                    ],
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "blocked_topic"
+    assert not router.payloads
 
 
 class SchemaRepairRouter:

@@ -15,8 +15,8 @@ class ChatCompletionRequest(BaseModel):
 
 
 class EvalTeamRequest(BaseModel):
-    rpm: int | None = Field(default=None, gt=0)
-    budget_inr: Decimal | None = Field(default=None, gt=0)
+    rpm: int | None = Field(default=60, gt=0)
+    budget_inr: Decimal | None = Field(default=None, ge=0)
     token_budget: int | None = Field(default=None, gt=0)
     blocked_topics: list[str] | None = None
     default_policy: Policy = "cheapest"

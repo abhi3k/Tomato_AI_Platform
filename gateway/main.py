@@ -33,6 +33,7 @@ from .cache_safety import is_cacheable_request
 from .analytics import router as analytics_router
 from .agent_api import router as agent_router
 from .db.models import ApiKey, Team
+from .db.migrations import ensure_team_constraint_schema
 from .db.session import create_database_engine, get_db_session
 from .evaluations import router as evaluations_router
 from .limits import (
@@ -79,6 +80,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.redis = redis
         app.state.router = router
         app.state.embedder = embedder
+        await ensure_team_constraint_schema(engine)
         await ensure_orders_schema(engine)
         await seed_orders(app.state.session_factory)
         yield
@@ -201,7 +203,6 @@ async def limit_exceeded_handler(request: Request, error: LimitExceeded) -> JSON
             "error": {
                 "message": str(error),
                 "type": error.error_type,
-                "param": None,
                 "code": error.code,
             }
         },
@@ -346,21 +347,31 @@ async def chat_completions(
 ) -> Any:
     forced_provider = get_forced_provider(chaos)
     payload = body.model_dump(exclude_none=True)
-    payload["messages"] = redact_pii(body.messages)
     team = authenticated.team
     policy = team.default_policy if team.default_policy in SUPPORTED_POLICIES else "cheapest"
     trace = request.state.tomato_trace
     trace.update(
         team_id=str(team.id),
         route_policy=policy,
-        request=redact_pii(payload),
     )
-    blocked_topic = find_blocked_topic(body.messages, team.blocked_topics)
+    user_messages = [
+        message for message in body.messages if message.get("role") == "user"
+    ]
+    blocked_topic = find_blocked_topic(user_messages, team.blocked_topics)
     if blocked_topic is not None:
-        raise HTTPException(
+        trace["request"] = redact_pii(payload)
+        return JSONResponse(
             status_code=400,
-            detail="The prompt contains a topic blocked for this team",
+            content={
+                "error": {
+                    "message": "Request violates team blocked-topics policy",
+                    "type": "invalid_request_error",
+                    "code": "blocked_topic",
+                }
+            },
         )
+    payload["messages"] = redact_pii(body.messages)
+    trace["request"] = redact_pii(payload)
     try:
         schema = requested_json_schema(payload.get("response_format"))
     except ValueError as error:
@@ -653,6 +664,7 @@ async def create_eval_team(
         budget_inr=body.budget_inr,
         token_budget=body.token_budget,
         blocked_topics=body.blocked_topics or [],
+        spent_inr=Decimal("0"),
     )
     try:
         async with session.begin():
