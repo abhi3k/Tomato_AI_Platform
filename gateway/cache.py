@@ -21,8 +21,8 @@ GEMINI_EMBEDDING_URL = (
     "gemini-embedding-2:embedContent"
 )
 DEFAULT_MODEL_PRICING: dict[str, tuple[Decimal, Decimal]] = {
-    "llama-3.3-70b-versatile": (Decimal("50.15"), Decimal("67.15")),
-    "llama-3.1-8b-instant": (Decimal("4.25"), Decimal("6.80")),
+    "openai/gpt-oss-120b": (Decimal("28.05"), Decimal("60.35")),
+    "openai/gpt-oss-20b": (Decimal("14.45"), Decimal("30.60")),
 }
 
 

@@ -540,7 +540,7 @@ class SchemaRepairRouter:
         output = self.outputs.pop(0)
         return RoutedCompletion(
             provider="groq",
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-120b",
             response={
                 "id": f"completion-{len(self.payloads)}",
                 "object": "chat.completion",

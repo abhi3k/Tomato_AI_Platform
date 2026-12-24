@@ -58,9 +58,9 @@ class GroqProvider(OpenAICompatibleProvider):
     ) -> None:
         key = api_key if api_key is not None else os.getenv("GROQ_API_KEY", "")
         model = default_model or os.getenv(
-            "GROQ_MODEL", "llama-3.3-70b-versatile"
+            "GROQ_MODEL", "openai/gpt-oss-120b"
         )
-        fastest_model = os.getenv("GROQ_FAST_MODEL", "llama-3.1-8b-instant")
+        fastest_model = os.getenv("GROQ_FAST_MODEL", "openai/gpt-oss-20b")
         super().__init__(
             base_url=base_url or os.getenv(
                 "GROQ_BASE_URL", "https://api.groq.com/openai/v1"
@@ -73,8 +73,8 @@ class GroqProvider(OpenAICompatibleProvider):
                     {
                         model,
                         fastest_model,
-                        "llama-3.1-8b-instant",
-                        "llama-3.3-70b-versatile",
+                        "openai/gpt-oss-20b",
+                        "openai/gpt-oss-120b",
                     }
                 ),
             ),

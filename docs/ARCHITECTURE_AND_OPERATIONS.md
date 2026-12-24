@@ -306,8 +306,8 @@ a model already supported by an adapter moves its provider first. Unsupported
 names, including `auto`, use the selected policy's model for each provider;
 the team `default_policy` is applied in the chat endpoint, with invalid stored
 values falling back to `cheapest`. Groq defaults are
-`llama-3.3-70b-versatile` for normal/best-quality selection and
-`llama-3.1-8b-instant` for its `fastest_model`; Gemini defaults to
+`openai/gpt-oss-120b` for normal/best-quality selection and
+`openai/gpt-oss-20b` for its `fastest_model`; Gemini defaults to
 `gemini-3.5-flash-lite`.
 If a model is not recognized, the adapter's policy-specific attribute or
 `default_model` is used.
@@ -326,6 +326,14 @@ HTTP 5xx, connection errors, and timeout errors. Other `APIStatusError`s are
 translated to `UpstreamProviderError` and become HTTP 502. When all viable
 candidates fail or are skipped, the router raises `ProvidersUnavailable`,
 mapped to HTTP 503.
+
+Groq model IDs are configurable because model availability changes. Groq's
+`llama-3.1-8b-instant` and `llama-3.3-70b-versatile` were shut down for
+developer/free tiers on August 16, 2026; use current IDs such as
+`openai/gpt-oss-20b` and `openai/gpt-oss-120b`. A Groq HTTP 404 is not in the
+retryable set, so the router surfaces it as HTTP 502 instead of trying the
+next provider. See [Groq's model list](https://console.groq.com/docs/models)
+and [deprecation page](https://console.groq.com/docs/deprecations).
 
 The Redis circuit breaker uses:
 
@@ -377,12 +385,14 @@ It quantizes the result to 8 decimal places. Defaults in
 
 | Model | Input INR / 1M | Output INR / 1M |
 |---|---:|---:|
-| `llama-3.3-70b-versatile` | 50.15 | 67.15 |
-| `llama-3.1-8b-instant` | 4.25 | 6.80 |
+| `openai/gpt-oss-120b` | 28.05 | 60.35 |
+| `openai/gpt-oss-20b` | 14.45 | 30.60 |
 
 `MODEL_PRICING_INR_PER_1M` can replace those defaults with a JSON object
-keyed by exact model name, for example
-`{"llama-3.3-70b-versatile":{"input":50.15,"output":67.15}}`.
+keyed by exact model name. These INR estimates convert Groq's published
+`$0.33/$0.71` and `$0.17/$0.36` per-million input/output rates at ₹85/USD.
+Configure a current exchange rate or your own rates if exact billing estimates
+are required.
 Missing rates in a configured object and unknown models are zero. This is
 estimated accounting based on provider-reported token counts, not a provider
 invoice reconciliation.
@@ -613,8 +623,8 @@ default exists.
 | `DATABASE_URL` | Local default `postgresql+asyncpg://tomato:tomato@localhost:5432/tomato_ai`; `.env.example` shows Neon TLS URL | Gateway and explicit `gateway.db.init_db` command | Required for the deployed database. `sslmode` is normalized to asyncpg's `ssl`; `channel_binding` is removed. |
 | `REDIS_URL` | Local default `redis://localhost:6379/0`; production uses Upstash `rediss://` | Gateway | Required for limits, routing state, and traces. `redis.asyncio.Redis.from_url` selects TLS from `rediss://`. |
 | `GROQ_API_KEY` | Empty | Gateway/provider adapters | Enables Groq; without it the adapter is unavailable. |
-| `GROQ_MODEL` | `llama-3.3-70b-versatile` | Gateway/provider adapter | Optional default/best-quality model override. |
-| `GROQ_FAST_MODEL` | `llama-3.1-8b-instant` | Gateway/provider adapter | Optional fastest-policy model override. |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` | Gateway/provider adapter | Optional default/best-quality model override. |
+| `GROQ_FAST_MODEL` | `openai/gpt-oss-20b` | Gateway/provider adapter | Optional fastest-policy model override. |
 | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | Gateway/provider adapter | Optional OpenAI-compatible endpoint override. |
 | `GROQ_MODELS` | Built-in supported model list | Gateway/provider adapter | Optional comma-separated supported-model override. |
 | `GEMINI_API_KEY` | Empty | Gateway chat and embedding adapters | Required for Gemini; cacheable requests also need it to create the `gemini-embedding-2` vector. |

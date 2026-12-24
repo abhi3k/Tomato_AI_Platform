@@ -32,6 +32,9 @@ from `.env` into the shell (PowerShell example):
 $env:DATABASE_URL = "postgresql+asyncpg://user:password@host/database?ssl=require"
 $env:REDIS_URL = "rediss://default:password@host:6379"
 $env:GROQ_API_KEY = "..."
+$env:GROQ_MODEL = "openai/gpt-oss-120b"
+$env:GROQ_FAST_MODEL = "openai/gpt-oss-20b"
+$env:GROQ_MODELS = "openai/gpt-oss-120b,openai/gpt-oss-20b"
 $env:GEMINI_API_KEY = "..."
 $env:ENABLE_EVAL_HOOKS = "true"
 ```
@@ -71,9 +74,13 @@ native Python and Next.js services rather than `@vercel/python` route handlers.
    before the catch-all route to the frontend.
 2. **Set environment variables.** In Vercel Project Settings → Environment
    Variables, add `DATABASE_URL`, `REDIS_URL`, `GROQ_API_KEY`, and
-   `GEMINI_API_KEY`. Add `CACHE_SIMILARITY_THRESHOLD=0.92` if you want to
-   override its default. Set `ENABLE_EVAL_HOOKS=false` in production and leave
-   `NEXT_PUBLIC_API_URL` unset for same-origin routing.
+   `GEMINI_API_KEY`, `GROQ_MODEL=openai/gpt-oss-120b`,
+   `GROQ_FAST_MODEL=openai/gpt-oss-20b`, and
+   `GROQ_MODELS=openai/gpt-oss-120b,openai/gpt-oss-20b`. These are active
+   Groq model IDs; do not retain the retired Llama model IDs. Add
+   `CACHE_SIMILARITY_THRESHOLD=0.92` if you want to override its default.
+   Set `ENABLE_EVAL_HOOKS=false` in production and leave `NEXT_PUBLIC_API_URL`
+   unset for same-origin routing.
 3. **Initialize and deploy.** Before using the deployment, run
    `python -m gateway.db.init_db` once with the same Neon `DATABASE_URL` in your
    local environment. Then deploy from Vercel or run `vercel deploy`. The
@@ -110,7 +117,7 @@ are enforced using `budget_inr`. `MODEL_PRICING_INR_PER_1M` can override
 estimated input/output model prices with a JSON object such as:
 
 ```json
-{"llama-3.3-70b-versatile":{"input":50.15,"output":67.15}}
+{"openai/gpt-oss-120b":{"input":28.05,"output":60.35}}
 ```
 
 Gemini costs default to zero unless configured. Redis Stream events are
