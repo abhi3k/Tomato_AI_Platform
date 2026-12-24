@@ -96,4 +96,6 @@ class GeminiProvider(OpenAICompatibleProvider):
             default_model=model,
             supported_models={model},
         )
+        self.fastest_model = model
+        self.best_quality_model = model
         self.available = bool(api_key)

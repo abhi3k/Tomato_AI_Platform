@@ -19,6 +19,13 @@ async def publish_trace_event(redis: Any, event: dict[str, Any]) -> str:
         "provider": str(event.get("provider") or ""),
         "model": str(event.get("model") or ""),
         "tokens": str(max(int(event.get("tokens") or 0), 0)),
+        "prompt_tokens": str(max(int(event.get("prompt_tokens") or 0), 0)),
+        "completion_tokens": str(
+            max(int(event.get("completion_tokens") or 0), 0)
+        ),
+        "total_tokens": str(
+            max(int(event.get("total_tokens", event.get("tokens")) or 0), 0)
+        ),
         "cost_inr": str(event.get("cost_inr") or "0"),
         "latency_ms": str(max(int(event.get("latency_ms") or 0), 0)),
         "cache_hit": "true" if event.get("cache_hit") else "false",
@@ -46,6 +53,11 @@ async def persist_trace_event(
             response=event.get("response") or {},
             model=event.get("model") or None,
             tokens=max(int(event.get("tokens") or 0), 0),
+            prompt_tokens=max(int(event.get("prompt_tokens") or 0), 0),
+            completion_tokens=max(int(event.get("completion_tokens") or 0), 0),
+            total_tokens=max(
+                int(event.get("total_tokens", event.get("tokens")) or 0), 0
+            ),
             cost_inr=Decimal(str(event.get("cost_inr") or "0")),
             latency_ms=max(int(event.get("latency_ms") or 0), 0),
             cache_hit=bool(event.get("cache_hit")),

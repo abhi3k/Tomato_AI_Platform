@@ -7,7 +7,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from .db.models import Order
+from .db.models import Order, SemanticCache
 
 REFUND_WINDOW_DAYS = 30
 
@@ -105,6 +105,9 @@ async def reset_orders(
     async with session_factory() as session:
         async with session.begin():
             await session.execute(delete(Order))
+            await session.execute(
+                delete(SemanticCache).where(SemanticCache.entity_ids != [])
+            )
             await _insert_sample_orders(session)
 
 
@@ -204,6 +207,9 @@ async def execute_order_tool(
                 order.status = "refunded"
                 order.refund_id = refund_id
                 order.refunded_at = datetime.now(timezone.utc)
+                await session.execute(
+                    delete(SemanticCache).where(SemanticCache.entity_ids != [])
+                )
                 return {
                     "issued": True,
                     "order_id": order_id,

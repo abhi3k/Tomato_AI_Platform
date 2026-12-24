@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from typing import Annotated, Any
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
@@ -22,12 +23,13 @@ from .api_dependencies import get_redis, get_team
 from .cache import (
     GeminiEmbedder,
     cache_hit_key,
-    cacheable_request,
     completion_cost_inr,
     completion_usage,
+    has_completion_usage,
     lookup_cached_response,
     store_cached_response,
 )
+from .cache_safety import is_cacheable_request
 from .analytics import router as analytics_router
 from .agent_api import router as agent_router
 from .db.models import ApiKey, Team
@@ -151,6 +153,9 @@ async def publish_chat_traces(request: Request, call_next: Any) -> Any:
         "provider": "",
         "model": "",
         "tokens": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
         "cost_inr": "0",
         "latency_ms": 0,
         "cache_hit": False,
@@ -195,9 +200,9 @@ async def limit_exceeded_handler(request: Request, error: LimitExceeded) -> JSON
         content={
             "error": {
                 "message": str(error),
-                "type": "rate_limit_error",
+                "type": error.error_type,
                 "param": None,
-                "code": "rate_limit_exceeded",
+                "code": error.code,
             }
         },
     )
@@ -264,6 +269,64 @@ def _sse_chunk(chunk: Any) -> str:
     return f"data: {payload}\n\n"
 
 
+def _chunk_data(chunk: Any) -> dict[str, Any]:
+    if isinstance(chunk, dict):
+        return chunk
+    if hasattr(chunk, "model_dump"):
+        return chunk.model_dump(mode="json", exclude_none=True)
+    return {}
+
+
+def _stream_delta_text(chunk: Any) -> str:
+    data = _chunk_data(chunk)
+    pieces: list[str] = []
+    for choice in data.get("choices") or []:
+        delta = choice.get("delta") or {}
+        content = delta.get("content")
+        if isinstance(content, str):
+            pieces.append(content)
+        for tool_call in delta.get("tool_calls") or []:
+            arguments = (tool_call.get("function") or {}).get("arguments")
+            if isinstance(arguments, str):
+                pieces.append(arguments)
+    return "".join(pieces)
+
+
+def _prompt_text(payload: dict[str, Any]) -> str:
+    return " ".join(
+        message.get("content", "")
+        for message in payload.get("messages", [])
+        if isinstance(message, dict) and isinstance(message.get("content"), str)
+    )
+
+
+def _estimated_tokens(text: str) -> int:
+    return max(1, len(text) // 4)
+
+
+def _estimated_completion_usage(
+    payload: dict[str, Any], response_text: str
+) -> tuple[int, int]:
+    return _estimated_tokens(_prompt_text(payload)), _estimated_tokens(response_text)
+
+
+def _fill_missing_usage(
+    payload: dict[str, Any],
+    response_text: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> tuple[int, int]:
+    if prompt_tokens > 0 and completion_tokens > 0:
+        return prompt_tokens, completion_tokens
+    estimated_prompt, estimated_completion = _estimated_completion_usage(
+        payload, response_text
+    )
+    return (
+        prompt_tokens or estimated_prompt,
+        completion_tokens or estimated_completion,
+    )
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -304,7 +367,12 @@ async def chat_completions(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     embedding: list[float] | None = None
-    is_cacheable = cacheable_request(payload)
+    raw_payload = body.model_dump(exclude_none=True)
+    is_cacheable, cache_bypass_reason = is_cacheable_request(
+        raw_payload, request.headers
+    )
+    if not is_cacheable:
+        logger.debug("Semantic cache bypassed: %s", cache_bypass_reason)
     if is_cacheable:
         try:
             embedding = await embedder.embed(
@@ -320,6 +388,7 @@ async def chat_completions(
                 team_id=team.id,
                 payload=payload,
                 embedding=embedding,
+                headers=request.headers,
             )
         except (RuntimeError, ValueError) as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
@@ -333,6 +402,11 @@ async def chat_completions(
                 ) from error
             trace.update(
                 cache_hit=True,
+                tokens=0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                cost_inr="0.000000",
                 response=redact_pii(cached_response),
             )
             return JSONResponse(
@@ -341,30 +415,58 @@ async def chat_completions(
             )
     try:
         if body.stream:
+            stream_payload = {
+                **payload,
+                "stream_options": {
+                    **(payload.get("stream_options") or {}),
+                    "include_usage": True,
+                },
+            }
             routed = await router.stream(
-                payload, policy=policy, forced_provider=forced_provider
+                stream_payload, policy=policy, forced_provider=forced_provider
             )
 
             async def events() -> AsyncIterator[str]:
                 input_tokens = 0
                 output_tokens = 0
+                usage_seen = False
+                output_text: list[str] = []
+                cost = Decimal("0")
                 try:
                     async for chunk in routed.chunks:
-                        chunk_input, chunk_output = completion_usage(chunk)
-                        input_tokens += chunk_input
-                        output_tokens += chunk_output
+                        if has_completion_usage(_chunk_data(chunk)):
+                            input_tokens, output_tokens = completion_usage(
+                                _chunk_data(chunk)
+                            )
+                            usage_seen = True
+                        output_text.append(_stream_delta_text(chunk))
                         yield _sse_chunk(chunk)
-                    if input_tokens or output_tokens:
-                        cost = completion_cost_inr(
-                            routed.model, input_tokens, output_tokens
+                    if not usage_seen or not input_tokens or not output_tokens:
+                        input_tokens, output_tokens = _fill_missing_usage(
+                            stream_payload,
+                            "".join(output_text),
+                            input_tokens,
+                            output_tokens,
                         )
-                        await record_usage(
-                            redis,
-                            team_id=team.id,
-                            input_tokens=input_tokens,
-                            output_tokens=output_tokens,
-                            cost_inr=cost,
-                        )
+                    cost = completion_cost_inr(
+                        routed.model, input_tokens, output_tokens
+                    )
+                    trace.update(
+                        prompt_tokens=input_tokens,
+                        completion_tokens=output_tokens,
+                        tokens=input_tokens + output_tokens,
+                        cost_inr=str(cost),
+                    )
+                    await record_usage(
+                        redis,
+                        session,
+                        team_id=team.id,
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                        cost_inr=cost,
+                        spent_inr=Decimal(str(team.spent_inr or 0)),
+                        spent_tokens=int(team.spent_tokens or 0),
+                    )
                     yield "data: [DONE]\n\n"
                 except (RuntimeError, ValueError) as error:
                     logger.exception("Could not account streamed completion")
@@ -382,11 +484,10 @@ async def chat_completions(
                         provider=routed.provider,
                         model=routed.model,
                         tokens=input_tokens + output_tokens,
-                        cost_inr=str(
-                            completion_cost_inr(
-                                routed.model, input_tokens, output_tokens
-                            )
-                        ),
+                        prompt_tokens=input_tokens,
+                        completion_tokens=output_tokens,
+                        total_tokens=input_tokens + output_tokens,
+                        cost_inr=str(cost),
                         fallback_used=routed.fallback_used,
                         response={"streamed": True},
                     )
@@ -412,9 +513,18 @@ async def chat_completions(
 
     response = _jsonable_completion(routed.response)
     input_tokens, output_tokens = completion_usage(response)
+    if not has_completion_usage(response) or not input_tokens or not output_tokens:
+        generated_text = response_content(response)
+        input_tokens, output_tokens = _fill_missing_usage(
+            payload,
+            generated_text if isinstance(generated_text, str) else "",
+            input_tokens,
+            output_tokens,
+        )
     fallback_used = routed.fallback_used
     final_provider = routed.provider
     final_model = routed.model
+    cost = completion_cost_inr(final_model, input_tokens, output_tokens)
     validation_error = (
         json_schema_validation_error(response, schema) if schema is not None else None
     )
@@ -445,6 +555,21 @@ async def chat_completions(
             raise HTTPException(status_code=502, detail=str(error)) from error
         repaired_response = _jsonable_completion(repaired.response)
         repaired_input, repaired_output = completion_usage(repaired_response)
+        if (
+            not has_completion_usage(repaired_response)
+            or not repaired_input
+            or not repaired_output
+        ):
+            repaired_text = response_content(repaired_response)
+            repaired_input, repaired_output = _fill_missing_usage(
+                repair_payload,
+                repaired_text if isinstance(repaired_text, str) else "",
+                repaired_input,
+                repaired_output,
+            )
+        cost += completion_cost_inr(
+            repaired.model, repaired_input, repaired_output
+        )
         input_tokens += repaired_input
         output_tokens += repaired_output
         response = repaired_response
@@ -453,11 +578,13 @@ async def chat_completions(
         fallback_used = fallback_used or repaired.fallback_used
         validation_error = json_schema_validation_error(response, schema)
 
-    cost = completion_cost_inr(final_model, input_tokens, output_tokens)
     trace.update(
         provider=final_provider,
         model=final_model,
         tokens=input_tokens + output_tokens,
+        prompt_tokens=input_tokens,
+        completion_tokens=output_tokens,
+        total_tokens=input_tokens + output_tokens,
         cost_inr=str(cost),
         fallback_used=fallback_used,
         response=redact_pii(response),
@@ -465,10 +592,13 @@ async def chat_completions(
     try:
         await record_usage(
             redis,
+            session,
             team_id=team.id,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cost_inr=cost,
+            spent_inr=Decimal(str(team.spent_inr or 0)),
+            spent_tokens=int(team.spent_tokens or 0),
         )
     except (RuntimeError, ValueError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
@@ -488,6 +618,7 @@ async def chat_completions(
                 payload=payload,
                 response=response,
                 embedding=embedding,
+                headers=request.headers,
             )
         except (RuntimeError, ValueError) as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
@@ -520,6 +651,7 @@ async def create_eval_team(
         default_policy=body.default_policy,
         rpm=body.rpm,
         budget_inr=body.budget_inr,
+        token_budget=body.token_budget,
         blocked_topics=body.blocked_topics or [],
     )
     try:

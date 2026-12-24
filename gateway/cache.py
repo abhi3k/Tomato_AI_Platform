@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -12,7 +13,9 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .cache_safety import extract_entity_identifiers, is_cacheable_request
 from .db.models import SemanticCache
+from .pricing import calculate_cost_inr
 
 logger = logging.getLogger(__name__)
 EMBEDDING_DIMENSIONS = 768
@@ -20,12 +23,6 @@ GEMINI_EMBEDDING_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
     "gemini-embedding-2:embedContent"
 )
-DEFAULT_MODEL_PRICING: dict[str, tuple[Decimal, Decimal]] = {
-    "openai/gpt-oss-120b": (Decimal("28.05"), Decimal("60.35")),
-    "openai/gpt-oss-20b": (Decimal("14.45"), Decimal("30.60")),
-}
-
-
 class GeminiEmbedder:
     def __init__(
         self,
@@ -85,21 +82,7 @@ class GeminiEmbedder:
 
 
 def cacheable_request(payload: dict[str, Any]) -> bool:
-    messages = payload.get("messages")
-    return (
-        not payload.get("stream")
-        and not payload.get("tools")
-        and not payload.get("tool_choice")
-        and not payload.get("response_format")
-        and bool(messages)
-        and all(
-            isinstance(message, dict)
-            and isinstance(message.get("content"), str)
-            and not message.get("tool_calls")
-            and message.get("role") in {"system", "user", "assistant"}
-            for message in messages
-        )
-    )
+    return is_cacheable_request(payload, {})[0]
 
 
 def _message_text(messages: list[dict[str, Any]]) -> str:
@@ -125,7 +108,11 @@ async def lookup_cached_response(
     team_id: Any,
     payload: dict[str, Any],
     embedding: list[float],
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
+    cacheable, _reason = is_cacheable_request(payload, headers)
+    if not cacheable:
+        return None
     if len(embedding) != EMBEDDING_DIMENSIONS:
         raise RuntimeError(
             f"Embedding has {len(embedding)} dimensions; "
@@ -137,6 +124,10 @@ async def lookup_cached_response(
         select(SemanticCache.response)
         .where(SemanticCache.team_id == team_id)
         .where(SemanticCache.cache_key == _cache_key(payload))
+        .where(
+            SemanticCache.entity_ids
+            == sorted(extract_entity_identifiers(payload["messages"]))
+        )
         .where(SemanticCache.expires_at > func.now())
         .where(distance < (1.0 - threshold))
         .order_by(distance)
@@ -162,7 +153,11 @@ async def store_cached_response(
     payload: dict[str, Any],
     response: dict[str, Any],
     embedding: list[float],
+    headers: Mapping[str, str] | None = None,
 ) -> None:
+    cacheable, _reason = is_cacheable_request(payload, headers)
+    if not cacheable:
+        return
     if len(embedding) != EMBEDDING_DIMENSIONS:
         raise RuntimeError(
             f"Embedding has {len(embedding)} dimensions; "
@@ -175,6 +170,7 @@ async def store_cached_response(
         team_id=team_id,
         cache_key=_cache_key(payload),
         query=_message_text(payload["messages"]),
+        entity_ids=sorted(extract_entity_identifiers(payload["messages"])),
         response=json.dumps(response, separators=(",", ":"), ensure_ascii=False),
         embedding=embedding,
         expires_at=datetime.now(timezone.utc) + timedelta(seconds=lifetime),
@@ -203,27 +199,17 @@ def completion_usage(response: Any) -> tuple[int, int]:
     )
 
 
+def has_completion_usage(response: Any) -> bool:
+    usage = response.get("usage") if isinstance(response, dict) else getattr(
+        response, "usage", None
+    )
+    return usage is not None
+
+
 def completion_cost_inr(
     model: str, input_tokens: int, output_tokens: int
 ) -> Decimal:
-    configured = os.getenv("MODEL_PRICING_INR_PER_1M")
-    if configured:
-        try:
-            prices = json.loads(configured)
-            model_prices = prices.get(model, {})
-            input_rate = Decimal(str(model_prices.get("input", 0)))
-            output_rate = Decimal(str(model_prices.get("output", 0)))
-        except (json.JSONDecodeError, AttributeError, TypeError, ValueError) as error:
-            raise ValueError("MODEL_PRICING_INR_PER_1M must be a model-to-rate JSON object") from error
-    else:
-        input_rate, output_rate = DEFAULT_MODEL_PRICING.get(
-            model, (Decimal("0"), Decimal("0"))
-        )
-    total = (
-        Decimal(input_tokens) * input_rate
-        + Decimal(output_tokens) * output_rate
-    ) / Decimal(1_000_000)
-    return total.quantize(Decimal("0.00000001"))
+    return Decimal(str(calculate_cost_inr(model, input_tokens, output_tokens)))
 
 
 def cache_hit_key(team_id: Any) -> str:

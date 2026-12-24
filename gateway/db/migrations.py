@@ -8,6 +8,11 @@ async def apply_gateway_migrations(engine: AsyncEngine) -> None:
         "VARCHAR(20) NOT NULL DEFAULT 'cheapest'",
         "ALTER TABLE teams ADD COLUMN IF NOT EXISTS rpm INTEGER",
         "ALTER TABLE teams ADD COLUMN IF NOT EXISTS budget_inr NUMERIC(12, 2)",
+        "ALTER TABLE teams ADD COLUMN IF NOT EXISTS token_budget INTEGER",
+        "ALTER TABLE teams ADD COLUMN IF NOT EXISTS spent_inr "
+        "NUMERIC(18, 6) NOT NULL DEFAULT 0",
+        "ALTER TABLE teams ADD COLUMN IF NOT EXISTS spent_tokens "
+        "INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE teams ADD COLUMN IF NOT EXISTS blocked_topics "
         "JSONB NOT NULL DEFAULT '[]'::jsonb",
         "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS rpm INTEGER",
@@ -29,6 +34,14 @@ async def apply_gateway_migrations(engine: AsyncEngine) -> None:
         "ALTER TABLE traces ADD COLUMN IF NOT EXISTS route_policy VARCHAR(20)",
         "ALTER TABLE traces ADD COLUMN IF NOT EXISTS provider VARCHAR(50)",
         "ALTER TABLE traces ADD COLUMN IF NOT EXISTS tokens INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE traces ADD COLUMN IF NOT EXISTS prompt_tokens "
+        "INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE traces ADD COLUMN IF NOT EXISTS completion_tokens "
+        "INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE traces ADD COLUMN IF NOT EXISTS total_tokens "
+        "INTEGER NOT NULL DEFAULT 0",
+        "UPDATE traces SET total_tokens = tokens "
+        "WHERE total_tokens = 0 AND tokens > 0",
         "ALTER TABLE traces ADD COLUMN IF NOT EXISTS cost_inr "
         "NUMERIC(12, 8) NOT NULL DEFAULT 0",
         "ALTER TABLE traces ADD COLUMN IF NOT EXISTS latency_ms "
@@ -39,8 +52,33 @@ async def apply_gateway_migrations(engine: AsyncEngine) -> None:
         "BOOLEAN NOT NULL DEFAULT false",
         "ALTER TABLE traces ALTER COLUMN team_id DROP NOT NULL",
         "CREATE UNIQUE INDEX IF NOT EXISTS ix_traces_request_id ON traces(request_id)",
+        "UPDATE teams AS team SET "
+        "spent_inr = COALESCE((SELECT SUM(trace.cost_inr) FROM traces AS trace "
+        "WHERE trace.team_id = team.id), 0), "
+        "spent_tokens = COALESCE((SELECT SUM(trace.total_tokens) FROM traces AS trace "
+        "WHERE trace.team_id = team.id), 0) "
+        "WHERE team.spent_inr = 0 AND team.spent_tokens = 0",
     )
     async with engine.begin() as connection:
+        entity_ids_exists = await connection.scalar(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM pg_attribute AS attribute "
+                "JOIN pg_class AS relation ON relation.oid = attribute.attrelid "
+                "JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace "
+                "WHERE namespace.nspname = current_schema() "
+                "AND relation.relname = 'semantic_cache' "
+                "AND attribute.attname = 'entity_ids' "
+                "AND NOT attribute.attisdropped)"
+            )
+        )
+        if not entity_ids_exists:
+            await connection.execute(
+                text(
+                    "ALTER TABLE semantic_cache ADD COLUMN entity_ids "
+                    "JSONB NOT NULL DEFAULT '[]'::jsonb"
+                )
+            )
+            await connection.execute(text("DELETE FROM semantic_cache"))
         for statement in statements:
             await connection.execute(text(statement))
         dimension = await connection.scalar(

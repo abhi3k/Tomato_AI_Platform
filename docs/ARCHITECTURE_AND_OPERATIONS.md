@@ -137,7 +137,8 @@ files. Generated Python bytecode, pytest/Ruff caches, and `.git` are omitted.
 | `gateway/providers.py` | `OpenAICompatibleProvider`, `GroqProvider`, `GeminiProvider`; uses `AsyncOpenAI`, provider environment settings, and upstream OpenAI-compatible endpoints. |
 | `gateway/routing.py` | `ProviderRouter`, policy order, model selection, retry/backoff, Redis circuit breaker, pre-stream failover, stream wrappers, and routed-result dataclasses. Depends on provider adapters and Redis. |
 | `gateway/limits.py` | `AuthenticatedTeam`, Lua scripts and `enforce_request_limits` / `record_usage`; Redis RPM, budget, token, and spend accounting. |
-| `gateway/cache.py` | `GeminiEmbedder` calls Gemini `gemini-embedding-2` at the Google REST API for 768-dimensional vectors; request cache eligibility, request-option hash, pgvector lookup/store, token extraction, INR cost, and cache hit key. Embedding input is PII-redacted. |
+| `gateway/cache.py` | `GeminiEmbedder` calls Gemini `gemini-embedding-2` at the Google REST API for 768-dimensional vectors; request-option hash, pgvector lookup/store, token extraction, INR cost, and cache hit key. Embedding input is PII-redacted. |
+| `gateway/cache_safety.py` | Extracts record identifiers and blocks semantic-cache lookup/write for stateful, personalized, creative, streaming, tool, or explicitly no-cache requests. |
 | `gateway/guardrails.py` | Recursive PII masking, blocked-topic matching, JSON-schema extraction/checking, provider output content extraction and validation. |
 | `gateway/traces.py` | `publish_trace_event` serializes request trace fields to Redis Stream `tomato:traces`; `persist_trace_event` writes directly to PostgreSQL with `ON CONFLICT(request_id) DO NOTHING`. |
 | `gateway/prompt_registry.py` | Authenticated create-version, promote-version, active-version APIs. Uses `Prompt` and SQLAlchemy. Prompt content is stored but is not automatically inserted into chat requests. |
@@ -215,10 +216,12 @@ values, and status `completed`.
    dependency uses `limits.enforce_request_limits`. Effective RPM is
    `api_key.rpm` when non-null, otherwise `team.rpm`; its Lua script increments
    `tomato:rpm:<api-key-uuid>` and sets a 60-second TTL on the first increment.
-   The budget Lua script reads `spent_inr` from `tomato:usage:<team-uuid>` and
-   rejects when `spent >= budget`. Failure is HTTP 429; the RPM variant has
-   `Retry-After`, and both use the same OpenAI-style error body. Redis errors
-   are reported as HTTP 503.
+   The budget Lua script initializes missing Redis spend counters from the
+   authenticated team's persisted totals, then checks both `budget_inr` and
+   optional `token_budget`. Exhaustion is HTTP 429 with an OpenAI-compatible
+   `insufficient_quota` / `budget_exceeded` error. RPM errors use
+   `rate_limit_error` / `rate_limit_exceeded` and include `Retry-After`.
+   Redis errors are reported as HTTP 503.
 4. **Input guardrails and PII masking.** `chat_completions` copies the Pydantic
    payload and replaces `messages` with `redact_pii(body.messages)` before
    provider routing. `find_blocked_topic` checks the original `body.messages`
@@ -230,16 +233,22 @@ values, and status `completed`.
    `requested_json_schema` checks that the nested `schema` is an object and
    validates the schema definition. Invalid schema configuration returns HTTP
    400.
-6. **Semantic cache lookup.** `cacheable_request` only enables cache for
-   non-streaming requests with nonempty messages where every message has a
-   string `content`, an allowed role, and no tools/tool calls; it also excludes
-   `tools`, `tool_choice`, and any `response_format`. For eligible requests,
+6. **Semantic cache lookup.** `is_cacheable_request` blocks streaming and tool
+   requests, structured responses, no-cache headers, temperatures above 0.3,
+   messages containing order/reference/long numeric identifiers, and prompts
+   about mutable or user-specific order/account state. Eligible requests must
+   have nonempty text messages with supported roles. For eligible requests,
    `GeminiEmbedder.embed` calls Google's Gemini `gemini-embedding-2` REST
    endpoint for 768 dimensions, using the PII-redacted messages.
    `lookup_cached_response` filters PostgreSQL `semantic_cache` by team,
-   option hash, unexpired `expires_at`, and cosine-distance threshold. A hit
-   increments `tomato:cache_hits:<team-uuid>`, puts the redacted response in
-   the trace, and returns it without provider call or usage accounting.
+   option hash, exact `entity_ids`, unexpired `expires_at`, and
+   cosine-distance threshold. New cache entries have an empty `entity_ids`
+   array because identifier-bearing requests bypass caching. Adding this field
+   to an existing database clears legacy entries once, since their safety
+   metadata cannot be verified. Order reset and successful refund operations
+   also delete any identifier-tagged entries. A hit increments
+   `tomato:cache_hits:<team-uuid>`, puts the redacted response in the trace,
+   and returns it without provider call or usage accounting.
 7. **Provider routing and execution.** `ProviderRouter.complete` or `.stream`
    picks a provider using policy/model rules, skips unavailable/open-circuit
    providers, retries retryable upstream errors, and considers the next
@@ -370,9 +379,9 @@ single SSE error object; it explicitly does not safely restart the stream.
 | Key | Redis type | Fields/TTL | Behavior |
 |---|---|---|---|
 | `tomato:rpm:<api-key-uuid>` | String/integer counter | `EXPIRE 60` when count first becomes 1 | Fixed 60-second counter window, not a rolling/sliding window. Per-key `rpm` overrides team RPM. |
-| `tomato:usage:<team-uuid>` | Hash | `input_tokens`, `output_tokens`, `total_tokens`, `cost_inr`, `spent_inr`; no expiry is set | Budget precheck reads `spent_inr`; recording usage atomically increments token fields and cost fields. |
+| `tomato:usage:<team-uuid>` | Hash | `input_tokens`, `output_tokens`, `total_tokens`, `spent_tokens`, `cost_inr`, `spent_inr`; no expiry is set | Budget precheck seeds missing spend counters from `teams`, then atomically checks INR/token budgets. Recording atomically increments Redis totals; matching totals are incremented in PostgreSQL `teams`. |
 
-`record_usage` calculates cost in `gateway/cache.py`:
+`calculate_cost_inr` in `gateway/pricing.py` calculates cost:
 
 ```text
 cost_inr =
@@ -380,29 +389,38 @@ cost_inr =
    + output_tokens * output_rate_inr_per_1m) / 1,000,000
 ```
 
-It quantizes the result to 8 decimal places. Defaults in
-`DEFAULT_MODEL_PRICING` are:
+It rounds the result to six decimal places. The default rate card, in INR per
+million input/output tokens, is:
 
 | Model | Input INR / 1M | Output INR / 1M |
 |---|---:|---:|
-| `openai/gpt-oss-120b` | 28.05 | 60.35 |
-| `openai/gpt-oss-20b` | 14.45 | 30.60 |
+| `openai/gpt-oss-120b` | 50.0 | 67.0 |
+| `openai/gpt-oss-20b` | 4.5 | 7.0 |
+| `gemini-3.5-flash-lite` | 10.0 | 30.0 |
+| `default` | 10.0 | 30.0 |
 
 `MODEL_PRICING_INR_PER_1M` can replace those defaults with a JSON object
-keyed by exact model name. These INR estimates convert Groq's published
-`$0.33/$0.71` and `$0.17/$0.36` per-million input/output rates at ₹85/USD.
-Configure a current exchange rate or your own rates if exact billing estimates
-are required.
-Missing rates in a configured object and unknown models are zero. This is
-estimated accounting based on provider-reported token counts, not a provider
-invoice reconciliation.
+keyed by exact model name. Unknown model names use the non-zero `default` rate
+card; partial overrides retain the other configured rate. These configured
+rates are demo accounting rates and are not provider invoice reconciliation.
 
 The budget check is before the model call; usage is recorded after completion.
-There is **no budget reservation** before provider execution, so concurrent
-requests can each pass the precheck and together exceed a budget before their
-cost is recorded. Stream accounting is recorded only after the stream
-finishes, if usage was observed. The `spent_inr` field is updated to the same
-Lua result as `cost_inr`; the Lua check compares `spent_inr`.
+The optional team `token_budget` and `budget_inr` are both checked. Redis Lua
+scripts perform each budget precheck and Redis usage increment atomically.
+Updated `spent_tokens` and `spent_inr` are also incremented in PostgreSQL
+`teams` so Redis can be re-seeded after its usage hash expires or is cleared.
+There is no cross-store transaction/reservation for a request in flight, so
+simultaneous requests may pass their prechecks before either finishes.
+
+Non-streaming usage is read from provider `usage.prompt_tokens` and
+`usage.completion_tokens`. Streaming calls include
+`stream_options={"include_usage":true}`; the terminal provider usage chunk is
+used as the exact total while chunks are forwarded to the client. If a provider
+omits usage metadata, the gateway estimates each side as
+`max(1, text_length // 4)`. This estimate is explicitly a fallback, not an
+exact provider count. Traces persist prompt, completion, and total token
+counts, along with the rounded INR cost. Semantic-cache hits bill zero tokens
+and ₹0.
 
 The `LimitExceeded` handler returns HTTP 429:
 
@@ -418,9 +436,9 @@ The `LimitExceeded` handler returns HTTP 429:
 ```
 
 RPM responses also set `Retry-After` to the positive Redis TTL (at least 1).
-Budget failures use the same error structure with message
-`Team spending budget has been exhausted`; the handler does not add
-`Retry-After` for budget exhaustion.
+Budget failures use `type: insufficient_quota` and `code: budget_exceeded`,
+with a clear message naming the exhausted INR or token budget. They do not add
+`Retry-After`.
 
 ### Semantic cache (M4)
 
@@ -582,11 +600,11 @@ the columns.
 
 | Table | Columns (type; constraints/defaults) | Indexes and foreign keys |
 |---|---|---|
-| `teams` | `id UUID PK`; `name VARCHAR(120) NOT NULL UNIQUE`; `default_policy VARCHAR(20) NOT NULL DEFAULT 'cheapest'`; `rpm INTEGER NULL`; `budget_inr NUMERIC(12,2) NULL`; `blocked_topics JSONB NOT NULL DEFAULT []`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` | Unique index backing `name`; referenced by `api_keys`, `prompts`, `semantic_cache`, `eval_runs`; nullable reference from `traces`. |
+| `teams` | `id UUID PK`; `name VARCHAR(120) NOT NULL UNIQUE`; `default_policy VARCHAR(20) NOT NULL DEFAULT 'cheapest'`; `rpm INTEGER NULL`; `budget_inr NUMERIC(12,2) NULL`; `token_budget INTEGER NULL`; `spent_inr NUMERIC(18,6) NOT NULL DEFAULT 0`; `spent_tokens INTEGER NOT NULL DEFAULT 0`; `blocked_topics JSONB NOT NULL DEFAULT []`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` | Unique index backing `name`; referenced by `api_keys`, `prompts`, `semantic_cache`, `eval_runs`; nullable reference from `traces`. |
 | `api_keys` | `id UUID PK`; `team_id UUID NOT NULL`; `name VARCHAR(120) NOT NULL`; `key_hash VARCHAR(128) NOT NULL UNIQUE`; `rpm INTEGER NULL`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`; `expires_at TIMESTAMPTZ NULL` | `team_id -> teams.id ON DELETE CASCADE`; `ix_api_keys_team_id`; unique key hash. |
 | `prompts` | `id UUID PK`; `team_id UUID NOT NULL`; `name VARCHAR(200) NOT NULL`; `content TEXT NOT NULL`; `version INTEGER NOT NULL DEFAULT 1`; `active BOOLEAN NOT NULL DEFAULT false`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`; `updated_at TIMESTAMPTZ NOT NULL DEFAULT now()` | `team_id -> teams.id ON DELETE CASCADE`; `ix_prompts_team_name(team_id,name)`; unique `uq_prompts_team_name_version(team_id,name,version)`; partial unique `uq_prompts_active(team_id,name) WHERE active`. |
-| `semantic_cache` | `id UUID PK`; `team_id UUID NOT NULL`; `cache_key VARCHAR(512) NOT NULL`; `query TEXT NOT NULL`; `response TEXT NOT NULL`; `embedding vector(768) NOT NULL`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`; `expires_at TIMESTAMPTZ NULL` | `team_id -> teams.id ON DELETE CASCADE`; `ix_semantic_cache_team_id`; HNSW `ix_semantic_cache_embedding` using `vector_cosine_ops`. |
-| `traces` | `id UUID PK`; `request_id UUID NOT NULL DEFAULT gen_random_uuid()`; `team_id UUID NULL`; `route_policy VARCHAR(20) NULL`; `provider VARCHAR(50) NULL`; `request JSONB NOT NULL`; `response JSONB NULL`; `model VARCHAR(200) NULL`; `tokens INTEGER NOT NULL DEFAULT 0`; `cost_inr NUMERIC(12,8) NOT NULL DEFAULT 0`; `latency_ms INTEGER NOT NULL DEFAULT 0`; `cache_hit BOOLEAN NOT NULL DEFAULT false`; `fallback_used BOOLEAN NOT NULL DEFAULT false`; `status VARCHAR(32) NOT NULL DEFAULT 'completed'`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` | `team_id -> teams.id ON DELETE CASCADE`; unique `ix_traces_request_id(request_id)`; `ix_traces_team_created_at(team_id,created_at)`. |
+| `semantic_cache` | `id UUID PK`; `team_id UUID NOT NULL`; `cache_key VARCHAR(512) NOT NULL`; `query TEXT NOT NULL`; `entity_ids JSONB NOT NULL DEFAULT []`; `response TEXT NOT NULL`; `embedding vector(768) NOT NULL`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`; `expires_at TIMESTAMPTZ NULL` | `team_id -> teams.id ON DELETE CASCADE`; `ix_semantic_cache_team_id`; HNSW `ix_semantic_cache_embedding` using `vector_cosine_ops`. |
+| `traces` | `id UUID PK`; `request_id UUID NOT NULL DEFAULT gen_random_uuid()`; `team_id UUID NULL`; `route_policy VARCHAR(20) NULL`; `provider VARCHAR(50) NULL`; `request JSONB NOT NULL`; `response JSONB NULL`; `model VARCHAR(200) NULL`; `prompt_tokens INTEGER NOT NULL DEFAULT 0`; `completion_tokens INTEGER NOT NULL DEFAULT 0`; `total_tokens INTEGER NOT NULL DEFAULT 0` (also retained as `tokens`); `cost_inr NUMERIC(12,8) NOT NULL DEFAULT 0`; `latency_ms INTEGER NOT NULL DEFAULT 0`; `cache_hit BOOLEAN NOT NULL DEFAULT false`; `fallback_used BOOLEAN NOT NULL DEFAULT false`; `status VARCHAR(32) NOT NULL DEFAULT 'completed'`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` | `team_id -> teams.id ON DELETE CASCADE`; unique `ix_traces_request_id(request_id)`; `ix_traces_team_created_at(team_id,created_at)`. |
 | `eval_runs` | `id UUID PK`; `team_id UUID NOT NULL`; `name VARCHAR(200) NOT NULL`; `status VARCHAR(32) NOT NULL DEFAULT 'pending'`; `config JSONB NULL`; `results JSONB NULL`; `created_at TIMESTAMPTZ NOT NULL DEFAULT now()`; `completed_at TIMESTAMPTZ NULL` | `team_id -> teams.id ON DELETE CASCADE`; `ix_eval_runs_team_created_at(team_id,created_at)`. |
 
 The `updated_at` model column uses SQLAlchemy's Python-side `onupdate=func.now()`;
@@ -601,15 +619,16 @@ database.
 | Key/stream/list | Type and fields | Expiry / consumers |
 |---|---|---|
 | `tomato:rpm:<api-key-uuid>` | String integer counter | 60 seconds from first increment. |
-| `tomato:usage:<team-uuid>` | Hash: `input_tokens`, `output_tokens`, `total_tokens`, `cost_inr`, `spent_inr` | No expiry set by application. |
+| `tomato:usage:<team-uuid>` | Hash: `input_tokens`, `output_tokens`, `total_tokens`, `spent_tokens`, `cost_inr`, `spent_inr` | No expiry set by application; missing spend totals initialize from PostgreSQL `teams`. |
 | `tomato:cache_hits:<team-uuid>` | String integer counter | No expiry set; not used in SQL analytics. |
 | `tomato:circuit:<provider>:failures` | String integer counter | 30 seconds, hard-coded. |
 | `tomato:circuit:<provider>:open` | String `"1"` | `CIRCUIT_BREAKER_RESET_SECONDS`, default 30. |
 | `tomato:traces` | Redis Stream of scalar fields, JSON-encoded request/response | No key TTL; gateway `XADD`s approximate `MAXLEN 100000`; no in-repository consumer. |
 
 Stream event fields: `request_id`, `team_id`, `route_policy`, `provider`,
-`model`, `tokens`, `cost_inr`, `latency_ms`, `cache_hit`, `fallback_used`,
-`request`, `response`, and `status`. The last two are compact JSON strings.
+`model`, `prompt_tokens`, `completion_tokens`, `total_tokens` (and legacy
+`tokens`), `cost_inr`, `latency_ms`, `cache_hit`, `fallback_used`, `request`,
+`response`, and `status`. The last two are compact JSON strings.
 
 ### Environment variables
 
@@ -635,7 +654,7 @@ default exists.
 | `CIRCUIT_BREAKER_RESET_SECONDS` | `30` | Gateway/router | Open-circuit TTL. |
 | `CACHE_SIMILARITY_THRESHOLD` | `0.92` | Gateway/cache | Valid range 0..1; pgvector cosine-distance threshold. |
 | `SEMANTIC_CACHE_TTL_SECONDS` | `86400` | Gateway/cache | Expiry for new cache rows; no scheduled delete job. |
-| `MODEL_PRICING_INR_PER_1M` | Empty | Gateway and evaluation background task | Optional JSON input/output pricing map; missing rates cost zero. |
+| `MODEL_PRICING_INR_PER_1M` | Empty | Gateway and evaluation background task | Optional JSON model-to-rate overrides; missing models use the non-zero default rate card in `gateway/pricing.py`. |
 | `ENABLE_EVAL_HOOKS` | `false` | Gateway | Set false in production; true exposes unauthenticated team-key provisioning and provider-list hooks. |
 | `CORS_ORIGINS` | `http://localhost:3000` | Gateway | Comma-separated allowed browser origins; same-origin Vercel routing does not need a cross-origin entry. |
 | `NEXT_PUBLIC_API_URL` | Unset | Frontend browser bundle | Unset uses relative same-origin requests; local Next.js rewrites proxy to `http://localhost:8000`. |
@@ -735,6 +754,7 @@ it does not require a local orders database.
 {
   "rpm": 60,
   "budget_inr": 250,
+  "token_budget": 100000,
   "blocked_topics": ["restricted topic"],
   "default_policy": "cheapest"
 }
@@ -742,8 +762,9 @@ it does not require a local orders database.
 
 All fields are optional; `default_policy` defaults to `cheapest` and is one of
 `cheapest`, `fastest`, `best_quality`. `rpm` and `budget_inr` must be positive
-when supplied. Response is `200 {"api_key":"tomato_..."}`. Storage errors
-return 503; disabled hook returns 404.
+when supplied; `token_budget` must be a positive integer. Response is
+`200 {"api_key":"tomato_..."}`. Storage errors return 503; disabled hook
+returns 404.
 
 `GET /api/eval/providers` is also gated and unauthenticated. Response:
 `200 {"providers":["groq","gemini"]}`; disabled hook returns 404.

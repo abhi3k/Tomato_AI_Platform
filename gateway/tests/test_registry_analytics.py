@@ -200,6 +200,9 @@ def test_analytics_summary_and_trace_listing_are_team_scoped(api_client: Any) ->
         response={"choices": []},
         status="completed",
         tokens=4,
+        prompt_tokens=3,
+        completion_tokens=1,
+        total_tokens=4,
         latency_ms=120,
         cost_inr=Decimal("0.02"),
         cache_hit=False,
@@ -219,3 +222,6 @@ def test_analytics_summary_and_trace_listing_are_team_scoped(api_client: Any) ->
     assert summary.json()["spend_by_team"][0]["team_id"] == str(team.id)
     assert traces.status_code == 200
     assert traces.json()["traces"][0]["request_id"] == str(trace.request_id)
+    assert traces.json()["traces"][0]["prompt_tokens"] == 3
+    assert traces.json()["traces"][0]["completion_tokens"] == 1
+    assert traces.json()["traces"][0]["total_tokens"] == 4

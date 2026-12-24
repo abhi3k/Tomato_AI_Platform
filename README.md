@@ -112,17 +112,23 @@ and stored as 768-dimensional pgvector vectors. `CACHE_SIMILARITY_THRESHOLD`
 defaults to `0.92`; `SEMANTIC_CACHE_TTL_SECONDS` defaults to `86400`. A schema
 upgrade from a different vector size clears incompatible cache entries.
 
-Redis stores per-key RPM counters and per-team token/spend totals. Team budgets
-are enforced using `budget_inr`. `MODEL_PRICING_INR_PER_1M` can override
-estimated input/output model prices with a JSON object such as:
+Redis stores per-key RPM counters and per-team token/spend totals. Team limits
+use `budget_inr` and the optional `token_budget`; both totals are also persisted
+on the `teams` row. Streamed requests ask the provider to include final usage
+counts and estimate tokens only if the provider omits them.
+
+The configured rate card is in `gateway/pricing.py`; rates are INR per million
+tokens and costs are rounded to six decimal places. `MODEL_PRICING_INR_PER_1M`
+can override rates with a JSON object such as:
 
 ```json
-{"openai/gpt-oss-120b":{"input":28.05,"output":60.35}}
+{"openai/gpt-oss-120b":{"input_inr_per_1m":50.0,"output_inr_per_1m":67.0}}
 ```
 
-Gemini costs default to zero unless configured. Redis Stream events are
-published to `tomato:traces` after the response; the gateway also persists
-traces directly to PostgreSQL.
+The card includes explicit Groq and Gemini rates plus a non-zero default
+fallback. Redis Stream events are published to `tomato:traces` after the
+response; the gateway also persists split and total token counts and cost to
+PostgreSQL traces.
 
 ## Reference agent
 

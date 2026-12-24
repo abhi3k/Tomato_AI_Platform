@@ -41,6 +41,13 @@ class Team(Base):
     )
     rpm: Mapped[int | None] = mapped_column(Integer)
     budget_inr: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    token_budget: Mapped[int | None] = mapped_column(Integer)
+    spent_inr: Mapped[Decimal] = mapped_column(
+        Numeric(18, 6), nullable=False, server_default=text("0")
+    )
+    spent_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
     blocked_topics: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )
@@ -137,6 +144,9 @@ class SemanticCache(Base):
     )
     cache_key: Mapped[str] = mapped_column(String(512), nullable=False)
     query: Mapped[str] = mapped_column(Text, nullable=False)
+    entity_ids: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
     response: Mapped[str] = mapped_column(Text, nullable=False)
     embedding: Mapped[list[float]] = mapped_column(Vector(768), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -172,6 +182,15 @@ class Trace(Base):
     response: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     model: Mapped[str | None] = mapped_column(String(200))
     tokens: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    prompt_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    completion_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    total_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
     cost_inr: Mapped[Decimal] = mapped_column(
         Numeric(12, 8), nullable=False, server_default=text("0")
     )

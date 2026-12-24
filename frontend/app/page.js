@@ -13,6 +13,23 @@ function metricValue(value, suffix = "") {
   })}${suffix}`;
 }
 
+function traceCost(value) {
+  if (value === undefined || value === null || Number.isNaN(Number(value))) {
+    return "—";
+  }
+  return `₹${Number(value).toFixed(6)}`;
+}
+
+function spendValue(value) {
+  if (value === undefined || value === null || Number.isNaN(Number(value))) {
+    return "—";
+  }
+  return `₹${Number(value).toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 4,
+  })}`;
+}
+
 function promptPreview(request) {
   const messages = request?.messages;
   const lastMessage = Array.isArray(messages) ? messages[messages.length - 1] : null;
@@ -102,7 +119,7 @@ function ComparisonResults({ run }) {
               <div className="result-stats">
                 <span>p50 {metricValue(result.p50_latency_ms, " ms")}</span>
                 <span>p95 {metricValue(result.p95_latency_ms, " ms")}</span>
-                <span>₹{metricValue(result.cost_inr)}</span>
+                <span>{spendValue(result.cost_inr)}</span>
               </div>
               {result.errors > 0 && (
                 <p className="error-note">{result.errors} provider errors</p>
@@ -543,8 +560,8 @@ export default function Home() {
         </article>
         <article className="metric-card metric-card-accent">
           <span className="metric-label">Spend · 24h</span>
-          <strong>₹{metricValue(recentSpend ?? metrics?.total_spend_inr)}</strong>
-          <span className="metric-foot">₹{metrics?.total_spend_inr || "0"} total for this team</span>
+          <strong>{spendValue(recentSpend ?? metrics?.total_spend_inr)}</strong>
+          <span className="metric-foot">{spendValue(metrics?.total_spend_inr)} total for this team</span>
         </article>
       </section>
 
@@ -576,7 +593,7 @@ export default function Home() {
                   <div className="spend-item" key={team.team_id}>
                     <div className="spend-item-label">
                       <span title={team.team_id}>Team {team.team_id.slice(0, 8)}</span>
-                      <b>₹{metricValue(amount)}</b>
+                      <b>{spendValue(amount)}</b>
                     </div>
                     <div className="score-track spend-track"><i style={{ width: `${share}%` }} /></div>
                   </div>
@@ -588,7 +605,7 @@ export default function Home() {
           )}
           <div className="spend-total">
             <span>Total spend</span>
-            <strong>₹{metricValue(metrics?.total_spend_inr)}</strong>
+            <strong>{spendValue(metrics?.total_spend_inr)}</strong>
           </div>
         </article>
       </section>
@@ -724,7 +741,7 @@ export default function Home() {
                 <th>Request</th>
                 <th>Provider / model</th>
                 <th>Latency</th>
-                <th>Tokens</th>
+                <th>Prompt / completion / total tokens</th>
                 <th>Cost</th>
                 <th>Status</th>
                 <th>Prompt preview</th>
@@ -739,8 +756,12 @@ export default function Home() {
                     <small>{trace.model || "—"}</small>
                   </td>
                   <td>{metricValue(trace.latency_ms, " ms")}</td>
-                  <td>{metricValue(trace.tokens)}</td>
-                  <td>₹{metricValue(trace.cost_inr)}</td>
+                  <td>
+                    {metricValue(trace.prompt_tokens)} /{" "}
+                    {metricValue(trace.completion_tokens)} /{" "}
+                    {metricValue(trace.total_tokens ?? trace.tokens)}
+                  </td>
+                  <td>{traceCost(trace.cost_inr)}</td>
                   <td><span className={`trace-status ${trace.status === "completed" ? "ok" : "bad"}`}>{trace.status}</span></td>
                   <td className="preview-cell" title={promptPreview(trace.request)}>{promptPreview(trace.request)}</td>
                 </tr>

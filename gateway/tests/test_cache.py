@@ -43,6 +43,7 @@ async def test_semantic_lookup_scopes_team_expiry_and_similarity(monkeypatch: An
     sql = str(session.statement.compile(dialect=postgresql.dialect()))
     assert cached == {"id": "cached"}
     assert "semantic_cache.team_id" in sql
+    assert "semantic_cache.entity_ids" in sql
     assert "semantic_cache.expires_at > now()" in sql
     assert "semantic_cache.embedding <=>" in sql
     distance_limit = session.statement.compile(

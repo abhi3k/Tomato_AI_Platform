@@ -4,7 +4,11 @@ from decimal import Decimal
 from typing import Any
 
 from redis.exceptions import RedisError
+from sqlalchemy import update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from .db.models import Team
 logger = logging.getLogger(__name__)
 
 RPM_SCRIPT = """
@@ -20,23 +24,33 @@ return {1, ttl}
 """
 
 BUDGET_SCRIPT = """
+redis.call('HSETNX', KEYS[1], 'spent_inr', ARGV[3])
+redis.call('HSETNX', KEYS[1], 'spent_tokens', ARGV[4])
 local spent = tonumber(redis.call('HGET', KEYS[1], 'spent_inr') or '0')
-local budget = tonumber(ARGV[1])
-if budget and spent >= budget then
-    return {0, tostring(spent)}
+local spent_tokens = tonumber(redis.call('HGET', KEYS[1], 'spent_tokens') or '0')
+local budget_inr = tonumber(ARGV[1])
+local token_budget = tonumber(ARGV[2])
+if budget_inr and spent >= budget_inr then
+    return {0, 'inr', tostring(spent), tostring(spent_tokens)}
 end
-return {1, tostring(spent)}
+if token_budget and spent_tokens >= token_budget then
+    return {0, 'tokens', tostring(spent), tostring(spent_tokens)}
+end
+return {1, '', tostring(spent), tostring(spent_tokens)}
 """
 
 RECORD_USAGE_SCRIPT = """
 local input_tokens = tonumber(ARGV[1])
 local output_tokens = tonumber(ARGV[2])
+redis.call('HSETNX', KEYS[1], 'spent_inr', ARGV[4])
+redis.call('HSETNX', KEYS[1], 'spent_tokens', ARGV[5])
 redis.call('HINCRBY', KEYS[1], 'input_tokens', input_tokens)
 redis.call('HINCRBY', KEYS[1], 'output_tokens', output_tokens)
 redis.call('HINCRBY', KEYS[1], 'total_tokens', input_tokens + output_tokens)
-local spent = redis.call('HINCRBYFLOAT', KEYS[1], 'cost_inr', ARGV[3])
-redis.call('HSET', KEYS[1], 'spent_inr', spent)
-return spent
+local spent = redis.call('HINCRBYFLOAT', KEYS[1], 'spent_inr', ARGV[3])
+redis.call('HSET', KEYS[1], 'cost_inr', spent)
+local spent_tokens = redis.call('HINCRBY', KEYS[1], 'spent_tokens', input_tokens + output_tokens)
+return {spent, spent_tokens}
 """
 
 
@@ -47,9 +61,18 @@ class AuthenticatedTeam:
 
 
 class LimitExceeded(Exception):
-    def __init__(self, message: str, retry_after: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        retry_after: int | None = None,
+        *,
+        error_type: str = "rate_limit_error",
+        code: str = "rate_limit_exceeded",
+    ) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+        self.error_type = error_type
+        self.code = code
 
 
 async def enforce_request_limits(
@@ -72,28 +95,47 @@ async def enforce_request_limits(
                 retry_after=max(int(ttl), 1),
             )
 
-    if team.budget_inr is not None:
-        try:
-            allowed, _spent = await redis.eval(
-                BUDGET_SCRIPT,
-                1,
-                f"tomato:usage:{team.id}",
-                str(Decimal(team.budget_inr)),
+    try:
+        allowed, exhausted, _spent, _spent_tokens = await redis.eval(
+            BUDGET_SCRIPT,
+            1,
+            f"tomato:usage:{team.id}",
+            str(Decimal(team.budget_inr)) if team.budget_inr is not None else "",
+            (
+                str(team.token_budget)
+                if getattr(team, "token_budget", None) is not None
+                else ""
+            ),
+            str(Decimal(getattr(team, "spent_inr", 0) or 0)),
+            str(int(getattr(team, "spent_tokens", 0) or 0)),
+        )
+    except RedisError as error:
+        logger.exception("Could not check team usage budgets")
+        raise RuntimeError("Budget enforcement is unavailable") from error
+    if int(allowed) != 1:
+        if exhausted == "tokens":
+            raise LimitExceeded(
+                "Team token budget exceeded",
+                error_type="insufficient_quota",
+                code="budget_exceeded",
             )
-        except RedisError as error:
-            logger.exception("Could not check team spending budget")
-            raise RuntimeError("Budget enforcement is unavailable") from error
-        if int(allowed) != 1:
-            raise LimitExceeded("Team spending budget has been exhausted")
+        raise LimitExceeded(
+            "Team INR budget exceeded",
+            error_type="insufficient_quota",
+            code="budget_exceeded",
+        )
 
 
 async def record_usage(
     redis: Any,
+    session: AsyncSession,
     *,
     team_id: Any,
     input_tokens: int,
     output_tokens: int,
     cost_inr: Decimal,
+    spent_inr: Decimal = Decimal("0"),
+    spent_tokens: int = 0,
 ) -> None:
     try:
         await redis.eval(
@@ -103,7 +145,23 @@ async def record_usage(
             input_tokens,
             output_tokens,
             str(cost_inr),
+            str(spent_inr),
+            spent_tokens,
         )
     except RedisError as error:
         logger.exception("Could not record team token usage")
         raise RuntimeError("Token usage accounting is unavailable") from error
+    try:
+        await session.execute(
+            update(Team)
+            .where(Team.id == team_id)
+            .values(
+                spent_inr=Team.spent_inr + cost_inr,
+                spent_tokens=Team.spent_tokens + input_tokens + output_tokens,
+            )
+        )
+        await session.commit()
+    except SQLAlchemyError as error:
+        await session.rollback()
+        logger.exception("Could not persist team token usage")
+        raise RuntimeError("Persistent usage accounting is unavailable") from error

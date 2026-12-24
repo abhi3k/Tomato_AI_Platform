@@ -27,7 +27,13 @@ class StubRouter:
     def __init__(self) -> None:
         self.forced_provider: str | None = None
         self.payloads: list[dict[str, Any]] = []
+        self.stream_payloads: list[dict[str, Any]] = []
         self.response_content: str | None = None
+        self.stream_usage: dict[str, int] | None = {
+            "prompt_tokens": 2,
+            "completion_tokens": 3,
+            "total_tokens": 5,
+        }
 
     async def complete(
         self, payload: dict[str, Any], *, policy: str, forced_provider: str | None
@@ -74,12 +80,21 @@ class StubRouter:
     async def stream(
         self, payload: dict[str, Any], *, policy: str, forced_provider: str | None
     ) -> RoutedStream:
+        self.stream_payloads.append(payload)
+
         async def chunks():
             yield {
                 "id": "chatcmpl-test",
                 "object": "chat.completion.chunk",
                 "choices": [{"delta": {"content": "hello"}}],
             }
+            if self.stream_usage is not None:
+                yield {
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion.chunk",
+                    "choices": [],
+                    "usage": self.stream_usage,
+                }
 
         return RoutedStream("gemini", "gemini-3.5-flash-lite", chunks())
 
@@ -142,21 +157,33 @@ class FakeRedis:
             count = self.counts.get(key, 0) + 1
             self.counts[key] = count
             return [int(count <= limit), 60]
-        if "redis.call('HGET'" in script:
-            budget = Decimal(str(args[1]))
-            spent = Decimal(str(self.hashes.get(key, {}).get("spent_inr", 0)))
-            return [int(spent < budget), str(spent)]
+        if "local budget_inr" in script:
+            usage = self.hashes.setdefault(key, {})
+            usage.setdefault("spent_inr", Decimal(str(args[3])))
+            usage.setdefault("spent_tokens", int(args[4]))
+            budget = Decimal(str(args[1])) if args[1] else None
+            token_budget = int(args[2]) if args[2] else None
+            spent = Decimal(str(usage["spent_inr"]))
+            tokens = int(usage["spent_tokens"])
+            if budget is not None and spent >= budget:
+                return [0, "inr", str(spent), str(tokens)]
+            if token_budget is not None and tokens >= token_budget:
+                return [0, "tokens", str(spent), str(tokens)]
+            return [1, "", str(spent), str(tokens)]
         if "HINCRBYFLOAT" in script:
             usage = self.hashes.setdefault(key, {})
             input_tokens, output_tokens = int(args[1]), int(args[2])
             cost = Decimal(str(args[3]))
+            usage.setdefault("spent_inr", Decimal(str(args[4])))
+            usage.setdefault("spent_tokens", int(args[5]))
             usage["input_tokens"] = int(usage.get("input_tokens", 0)) + input_tokens
             usage["output_tokens"] = int(usage.get("output_tokens", 0)) + output_tokens
             usage["total_tokens"] = int(usage.get("total_tokens", 0)) + input_tokens + output_tokens
             spent = Decimal(str(usage.get("spent_inr", 0))) + cost
             usage["spent_inr"] = spent
             usage["cost_inr"] = spent
-            return str(spent)
+            usage["spent_tokens"] = int(usage["spent_tokens"]) + input_tokens + output_tokens
+            return [str(spent), str(usage["spent_tokens"])]
         raise AssertionError("Unexpected Redis script")
 
     async def incr(self, key: str) -> int:
@@ -199,6 +226,9 @@ def override_chat_dependencies(
             "default_policy": "cheapest",
             "rpm": None,
             "budget_inr": budget_inr,
+            "token_budget": None,
+            "spent_inr": Decimal("0"),
+            "spent_tokens": 0,
             "blocked_topics": blocked_topics or [],
         },
     )()
@@ -240,6 +270,7 @@ def test_eval_team_returns_key_and_stores_optional_policy_data(
                 json={
                     "rpm": 60,
                     "budget_inr": 250,
+                    "token_budget": 10000,
                     "blocked_topics": ["medical advice"],
                     "default_policy": "best_quality",
                 },
@@ -253,6 +284,7 @@ def test_eval_team_returns_key_and_stores_optional_policy_data(
     api_key = next(entity for entity in session.entities if isinstance(entity, ApiKey))
     assert team.rpm == 60
     assert team.budget_inr == 250
+    assert team.token_budget == 10000
     assert team.blocked_topics == ["medical advice"]
     assert team.default_policy == "best_quality"
     assert len(api_key.key_hash) == 64
@@ -305,7 +337,7 @@ def test_chat_completion_returns_openai_json(monkeypatch: Any) -> None:
     usage = next(iter(redis.hashes.values()))
     assert usage["input_tokens"] == 2
     assert usage["output_tokens"] == 3
-    assert usage["cost_inr"] >= 0
+    assert usage["cost_inr"] > 0
     assert any("INSERT INTO traces" in str(statement) for statement in session.statements)
 
 
@@ -331,7 +363,7 @@ def test_chaos_header_is_forwarded_to_router(monkeypatch: Any) -> None:
 
 def test_chat_completion_stream_returns_sse(monkeypatch: Any) -> None:
     monkeypatch.setenv("GROQ_API_KEY", "")
-    _, redis, _ = override_chat_dependencies()
+    session, redis, router = override_chat_dependencies()
     try:
         with TestClient(app) as client:
             response = client.post(
@@ -350,6 +382,47 @@ def test_chat_completion_stream_returns_sse(monkeypatch: Any) -> None:
     assert "data: [DONE]" in response.text
     assert len(redis.events) == 1
     assert redis.events[0][1]["response"] == '{"streamed":true}'
+    assert router.stream_payloads[0]["stream_options"] == {"include_usage": True}
+    usage = next(iter(redis.hashes.values()))
+    assert usage["input_tokens"] == 2
+    assert usage["output_tokens"] == 3
+    assert usage["spent_tokens"] == 5
+    assert Decimal(usage["spent_inr"]) > 0
+    assert redis.events[0][1]["prompt_tokens"] == "2"
+    assert redis.events[0][1]["completion_tokens"] == "3"
+    assert redis.events[0][1]["total_tokens"] == "5"
+    assert "UPDATE teams SET" in str(session.statements[-2])
+
+
+@pytest.mark.parametrize(
+    ("stream_usage", "expected_output_tokens"),
+    [(None, 1), ({"completion_tokens": 3}, 3)],
+)
+def test_stream_completion_estimates_missing_provider_usage(
+    monkeypatch: Any,
+    stream_usage: dict[str, int] | None,
+    expected_output_tokens: int,
+) -> None:
+    _, redis, router = override_chat_dependencies()
+    router.stream_usage = stream_usage
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": True,
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    usage = next(iter(redis.hashes.values()))
+    assert usage["input_tokens"] == 1
+    assert usage["output_tokens"] == expected_output_tokens
+    assert Decimal(usage["spent_inr"]) > 0
 
 
 def test_chat_completion_returns_openai_rpm_error() -> None:
@@ -386,6 +459,9 @@ def test_chat_completion_rejects_exhausted_team_budget() -> None:
             "default_policy": "cheapest",
             "rpm": None,
             "budget_inr": Decimal("10"),
+            "token_budget": None,
+            "spent_inr": Decimal("0"),
+            "spent_tokens": 0,
         },
     )()
     app.dependency_overrides[get_team] = lambda: AuthenticatedTeam(
@@ -410,6 +486,51 @@ def test_chat_completion_rejects_exhausted_team_budget() -> None:
         app.dependency_overrides.clear()
 
     assert response.status_code == 429
+    assert response.json()["error"]["type"] == "insufficient_quota"
+    assert response.json()["error"]["code"] == "budget_exceeded"
+
+
+def test_chat_completion_rejects_exhausted_team_token_budget() -> None:
+    redis = FakeRedis()
+    team_id = uuid.uuid4()
+    redis.hashes[f"tomato:usage:{team_id}"] = {"spent_tokens": 50}
+    team = type(
+        "TeamContext",
+        (),
+        {
+            "id": team_id,
+            "default_policy": "cheapest",
+            "rpm": None,
+            "budget_inr": None,
+            "token_budget": 50,
+            "spent_inr": Decimal("0"),
+            "spent_tokens": 0,
+        },
+    )()
+    app.dependency_overrides[get_team] = lambda: AuthenticatedTeam(
+        team, type("ApiKeyContext", (), {"id": uuid.uuid4(), "rpm": None})()
+    )
+    app.dependency_overrides[get_router] = lambda: StubRouter()
+    app.dependency_overrides[get_db_session] = lambda: FakeSession()
+    app.dependency_overrides[get_redis] = lambda: redis
+    app.dependency_overrides[get_embedder] = lambda: FakeEmbedder()
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": "hello"}],
+                },
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 429
+    assert response.json()["error"]["type"] == "insufficient_quota"
+    assert response.json()["error"]["code"] == "budget_exceeded"
+    assert "token budget" in response.json()["error"]["message"]
     assert "budget" in response.json()["error"]["message"]
 
 
@@ -437,6 +558,11 @@ def test_semantic_cache_hit_skips_provider_and_counts_metric() -> None:
     assert not router.forced_provider
     assert session.statements
     assert any(key.startswith("tomato:cache_hits:") for key in redis.counts)
+    trace = redis.events[0][1]
+    assert trace["prompt_tokens"] == "0"
+    assert trace["completion_tokens"] == "0"
+    assert trace["total_tokens"] == "0"
+    assert trace["cost_inr"] == "0.000000"
 
 
 def test_pii_is_redacted_before_provider_and_in_trace() -> None:
