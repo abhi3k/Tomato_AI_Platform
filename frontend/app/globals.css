@@ -304,6 +304,66 @@ h1 {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+}
+
+.ab-comparison-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ab-variant {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 15px;
+  background: #fbfcfa;
+}
+
+.ab-variant-heading,
+.ab-variant dl > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ab-variant-heading {
+  margin-bottom: 12px;
+}
+
+.ab-variant-heading h3 {
+  margin: 0;
+  font-family: Manrope, sans-serif;
+  font-size: 16px;
+}
+
+.ab-variant-heading span {
+  border-radius: 999px;
+  padding: 4px 8px;
+  background: var(--green-soft);
+  color: var(--green-dark);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.ab-variant dl {
+  display: grid;
+  gap: 9px;
+  margin: 0;
+}
+
+.ab-variant dl > div {
+  font-size: 12px;
+}
+
+.ab-variant dt {
+  color: var(--muted);
+}
+
+.ab-variant dd {
+  margin: 0;
+  font-weight: 700;
+  text-align: right;
   margin-bottom: 21px;
 }
 
@@ -951,6 +1011,7 @@ td small {
   }
 
   .visual-grid,
+  .ab-comparison-grid,
   .prompt-tools,
   .comparison-grid,
   .agent-layout {

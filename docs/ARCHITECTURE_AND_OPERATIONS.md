@@ -139,16 +139,16 @@ files. Generated Python bytecode, pytest/Ruff caches, and `.git` are omitted.
 | `gateway/main.py` | FastAPI app, lifespan, CORS, route registration, `/health`, `/v1/chat/completions`, eval hooks, trace middleware, OpenAI-style rate-limit exception handler. `chat_completions` coordinates dependencies, cache, `ProviderRouter`, guardrails, Redis usage, and trace state. |
 | `gateway/api_dependencies.py` | `get_team` validates the Bearer key by SHA-256 hash and joins `ApiKey` to `Team`; `get_redis` retrieves app-state Redis. |
 | `gateway/providers.py` | `OpenAICompatibleProvider`, `GroqProvider`, `GeminiProvider`; uses `AsyncOpenAI`, provider environment settings, and upstream OpenAI-compatible endpoints. |
-| `gateway/routing.py` | `ProviderRouter`, policy order, model selection, retry/backoff, Redis circuit breaker, pre-stream failover, stream wrappers, and routed-result dataclasses. Depends on provider adapters and Redis. |
+| `gateway/routing.py` | `ProviderRouter`, policy order, model selection, A/B provider preference, retry/backoff, Redis circuit breaker, pre-stream failover, stream wrappers, and routed-result dataclasses. Depends on provider adapters and Redis. |
 | `gateway/limits.py` | `AuthenticatedTeam`, Lua scripts and `enforce_request_limits` / `record_usage`; Redis RPM, budget, token, and spend accounting. |
 | `gateway/cache.py` | `GeminiEmbedder` calls Gemini `gemini-embedding-2` at the Google REST API for 768-dimensional vectors; request-option hash, pgvector lookup/store, token extraction, INR cost, and cache hit key. Embedding input is PII-redacted. |
 | `gateway/cache_safety.py` | Extracts record identifiers and blocks semantic-cache lookup/write for stateful, personalized, creative, streaming, tool, or explicitly no-cache requests. |
-| `gateway/guardrails.py` | Recursive PII masking, blocked-topic matching, JSON-schema extraction/checking, provider output content extraction and validation. |
+| `gateway/guardrails.py` | Recursive PII masking including Devanagari digits and Hindi identifier labels, blocked-topic matching, JSON-schema extraction/checking, provider output content extraction and validation. |
 | `gateway/traces.py` | `publish_trace_event` serializes request trace fields to Redis Stream `tomato:traces`; `persist_trace_event` writes directly to PostgreSQL with `ON CONFLICT(request_id) DO NOTHING`. |
 | `gateway/prompt_registry.py` | Authenticated create-version, promote-version, active-version, and render APIs. Uses `Prompt` and SQLAlchemy; `/v1/chat/completions` resolves registered prompts when `prompt_slug` is supplied. |
 | `gateway/evaluations.py` | Authenticated eval create/list/fetch APIs. `POST /api/evals/run` stores a pending `EvalRun` and schedules `process_eval_run` with FastAPI `BackgroundTasks`; no Redis job push. |
 | `gateway/eval_worker.py` | `evaluate_comparison` and `process_eval_run` run prompt comparisons through `/v1/chat/completions`, score results, and persist status/results. `process_eval_run` is scheduled by FastAPI `BackgroundTasks`. |
-| `gateway/analytics.py` | Authenticated, team-filtered `/api/metrics/summary` and `/api/traces`. Uses PostgreSQL aggregate queries and the `Trace` model. |
+| `gateway/analytics.py` | Authenticated, team-filtered `/api/metrics/summary`, `/api/metrics/ab`, and `/api/traces`. Uses PostgreSQL aggregate queries and the `Trace` model. |
 | `gateway/agent_api.py` | Authenticated `/api/agent/orders` and `/api/agent/reset`; `/api/agent/chat` authenticates the API key supplied in its JSON body. |
 | `gateway/orders.py` | Idempotently creates the Postgres orders table/index, seeds/resets sample data, lists orders, and enforces policy with row-locked refund execution. |
 | `gateway/refund_agent.py` | Async `run_refund_agent` tool loop. Calls only the gateway chat-completions endpoint and dispatches tools to Postgres. |
@@ -232,7 +232,9 @@ values, and status `completed`.
    `blocked_topic`. Allowed messages are then redacted before provider routing;
    trace request data is redacted before publication. The Gemini embedding
    request receives JSON generated from the already-redacted
-   `payload["messages"]`.
+   `payload["messages"]`. The redactor normalizes Devanagari numerals only for
+   matching and preserves original character offsets for redaction; Hindi
+   Aadhaar, PAN, phone, mobile, and email labels are also recognized.
 5. **JSON-schema request setup.** If `response_format.type` is `json_schema`,
    `requested_json_schema` checks that the nested `schema` is an object and
    validates the schema definition. Invalid schema configuration returns HTTP
@@ -256,7 +258,12 @@ values, and status `completed`.
 7. **Provider routing and execution.** `ProviderRouter.complete` or `.stream`
    picks a provider using policy/model rules, skips unavailable/open-circuit
    providers, retries retryable upstream errors, and considers the next
-   provider. The optional `X-Tomato-Chaos` header is validated as exactly
+   provider. Optional `X-Tomato-AB-Split` assigns a percentage of requests to
+   Variant B (Gemini) and the rest to Variant A (Groq); the
+   `X-Tomato-AB-Variant` override selects A or B for deterministic tests.
+   A/B-assigned requests bypass semantic caching so the chosen provider is
+   called, and the assignment is stored in the request trace and returned in
+   the response header. The optional `X-Tomato-Chaos` header is validated as exactly
    `fail-provider=groq` or `fail-provider=gemini`. The named provider is moved
    first, then deliberately skipped as a simulated failure; the remaining
    candidate can serve as fallback. Tool definitions and tool-call arguments
@@ -502,7 +509,9 @@ These are pattern matches, not government-identifier validation. The outbound
 chat messages and trace request/response are redacted; the normal chat
 response body is not rewritten by the gateway's trace-redaction step. The
 redactor is applied to messages before the provider, not indiscriminately to
-every top-level completion request option.
+every top-level completion request option. Devanagari digits are normalized
+for matching, and Hindi labels such as `आधार`, `पैन`, `फ़ोन`, `फोन`, `मोबाइल`,
+and `ईमेल` redact the following identifier while retaining all other text.
 
 `find_blocked_topic` converts prompt values (mapping values/list/tuple
 members) to text, casefolds, collapses whitespace, and checks whether each
@@ -608,6 +617,12 @@ contains only that caller's team, not a cross-tenant leaderboard. Metrics
 include all persisted chat traces in the time window, including traces with
 HTTP error status; eval provider calls are included because they use the chat
 endpoint.
+
+`GET /api/metrics/ab?window_hours=24` is also team-key authenticated and
+groups traces by the recorded `request.ab_variant` value. It returns Variant A
+and B request counts, p50/p95 latency, error rate, average INR cost, and total
+INR cost. Requests without A/B assignment are excluded. The dashboard polls
+this endpoint with its other metrics every 15 seconds.
 
 ### Load Test & Gateway Overhead (G2)
 
@@ -728,7 +743,9 @@ are **not authenticated**.
 `POST /v1/chat/completions`
 
 Headers: `Authorization: Bearer <key>`; optional
-`X-Tomato-Chaos: fail-provider=groq|gemini`; `Content-Type: application/json`.
+`X-Tomato-Chaos: fail-provider=groq|gemini`,
+`X-Tomato-AB-Split: 0..100`, and `X-Tomato-AB-Variant: A|B`;
+`Content-Type: application/json`.
 The body requires `model` and `messages`; `stream` defaults false. Extra
 fields are allowed and forwarded.
 
@@ -919,6 +936,13 @@ range 1..720. Returns:
 allocated budget; `total_spend_inr` remains spend within `window_hours`.
 Remaining budget is clamped to zero. Utilization is `null` for an unlimited or
 zero-value budget.
+
+`GET /api/metrics/ab?window_hours=24` returns the same time-window aggregate
+fields grouped under `variants.A` and `variants.B`; groups with no traces
+contain zero values. A/B traffic uses `X-Tomato-AB-Split` to select the
+percentage routed to Gemini and optionally accepts `X-Tomato-AB-Variant` to
+force a variant. `X-Tomato-AB-Variant` is returned in the response and
+persisted in the trace request metadata.
 
 `GET /api/traces?limit=50` is team-key authenticated; limit is 1..100.
 Response: `{"traces":[...]}`. Each trace contains `request_id`, `provider`,

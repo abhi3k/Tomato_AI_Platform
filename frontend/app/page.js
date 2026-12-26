@@ -181,6 +181,7 @@ export default function Home() {
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [metrics, setMetrics] = useState(null);
+  const [abMetrics, setAbMetrics] = useState(null);
   const [traces, setTraces] = useState([]);
   const [runs, setRuns] = useState([]);
   const [selectedRunId, setSelectedRunId] = useState("");
@@ -208,6 +209,7 @@ export default function Home() {
     try {
       const responses = await Promise.all([
         fetch(`${API_URL}/api/metrics/summary`, { headers }),
+        fetch(`${API_URL}/api/metrics/ab`, { headers }),
         fetch(`${API_URL}/api/traces?limit=20`, { headers }),
         fetch(`${API_URL}/api/evals?limit=10`, { headers }),
       ]);
@@ -216,10 +218,11 @@ export default function Home() {
         const detail = await failed.json().catch(() => ({}));
         throw new Error(detail.detail || `Dashboard request failed (${failed.status})`);
       }
-      const [nextMetrics, nextTraces, nextRuns] = await Promise.all(
+      const [nextMetrics, nextAbMetrics, nextTraces, nextRuns] = await Promise.all(
         responses.map((response) => response.json()),
       );
       setMetrics(nextMetrics);
+      setAbMetrics(nextAbMetrics);
       setTraces(nextTraces.traces || []);
       setRuns(nextRuns.runs || []);
       setSelectedRunId((selected) => {
@@ -606,6 +609,38 @@ export default function Home() {
           <strong>{spendValue(metrics?.total_spend_inr)}</strong>
           <span className="metric-foot">Current 24-hour window</span>
         </article>
+      </section>
+
+      <section className="panel ab-panel" aria-label="Online A/B routing metrics">
+        <div className="panel-heading">
+          <div>
+            <p className="eyebrow">ONLINE EXPERIMENTS</p>
+            <h2>Online A/B Routing Metrics</h2>
+          </div>
+          <span className="pill">Live · 24h</span>
+        </div>
+        <div className="ab-comparison-grid">
+          {[
+            { key: "A", provider: "groq" },
+            { key: "B", provider: "gemini" },
+          ].map(({ key, provider }) => {
+            const variant = abMetrics?.variants?.[key];
+            return (
+              <article className={`ab-variant ab-variant-${key.toLowerCase()}`} key={key}>
+                <div className="ab-variant-heading">
+                  <h3>Variant {key}</h3>
+                  <span>{provider}</span>
+                </div>
+                <dl>
+                  <div><dt>Requests</dt><dd>{metricValue(variant?.requests)}</dd></div>
+                  <div><dt>Latency p50 / p95</dt><dd>{metricValue(variant?.p50_latency_ms)} / {metricValue(variant?.p95_latency_ms, " ms")}</dd></div>
+                  <div><dt>Error rate</dt><dd>{metricValue((variant?.error_rate || 0) * 100, "%")}</dd></div>
+                  <div><dt>Avg / total cost</dt><dd>{variant ? `${traceCost(variant.avg_cost_inr)} / ${traceCost(variant.total_cost_inr)}` : "—"}</dd></div>
+                </dl>
+              </article>
+            );
+          })}
+        </div>
       </section>
 
       <section className="visual-grid">

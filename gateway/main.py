@@ -106,7 +106,19 @@ app.add_middleware(
         if origin.strip()
     ],
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "Cache-Control",
+        "X-Tomato-AB-Split",
+        "X-Tomato-AB-Variant",
+    ],
+    expose_headers=[
+        "X-Request-ID",
+        "X-Tomato-AB-Variant",
+        "X-Tomato-Provider",
+        "X-Tomato-Model",
+    ],
 )
 app.include_router(prompt_registry_router)
 app.include_router(evaluations_router)
@@ -180,6 +192,9 @@ async def publish_chat_traces(request: Request, call_next: Any) -> Any:
 
     trace = request.state.tomato_trace
     response.headers["X-Request-ID"] = trace["request_id"]
+    ab_variant = getattr(request.state, "tomato_ab_variant", None)
+    if ab_variant is not None:
+        response.headers["X-Tomato-AB-Variant"] = ab_variant
     background_tasks = BackgroundTasks()
     if response.background is not None:
         background_tasks.add_task(response.background)
@@ -265,6 +280,35 @@ def get_forced_provider(value: str | None) -> str | None:
             detail="X-Tomato-Chaos must use fail-provider=groq or fail-provider=gemini",
         )
     return match.group(1)
+
+
+def get_ab_variant(split_value: str | None, override: str | None) -> str | None:
+    split: int | None = None
+    if split_value is not None:
+        try:
+            split = int(split_value.strip())
+        except ValueError as error:
+            raise HTTPException(
+                status_code=400,
+                detail="X-Tomato-AB-Split must be an integer from 0 to 100",
+            ) from error
+        if not 0 <= split <= 100:
+            raise HTTPException(
+                status_code=400,
+                detail="X-Tomato-AB-Split must be an integer from 0 to 100",
+            )
+
+    if override is not None:
+        variant = override.strip()
+        if variant not in {"A", "B"}:
+            raise HTTPException(
+                status_code=400,
+                detail="X-Tomato-AB-Variant must be A or B",
+            )
+        return variant
+    if split is None:
+        return None
+    return "B" if secrets.randbelow(100) < split else "A"
 
 
 def _jsonable_completion(response: Any) -> dict[str, Any]:
@@ -367,8 +411,16 @@ async def chat_completions(
     embedder: Annotated[GeminiEmbedder, Depends(get_embedder)],
     _limits: Annotated[None, Depends(enforce_chat_limits)],
     chaos: Annotated[str | None, Header(alias="X-Tomato-Chaos")] = None,
+    ab_split_header: Annotated[str | None, Header(alias="X-Tomato-AB-Split")] = None,
+    ab_variant_override: Annotated[
+        str | None, Header(alias="X-Tomato-AB-Variant")
+    ] = None,
 ) -> Any:
     forced_provider = get_forced_provider(chaos)
+    ab_variant = get_ab_variant(ab_split_header, ab_variant_override)
+    if ab_variant is not None:
+        request.state.tomato_ab_variant = ab_variant
+    preferred_provider = {"A": "groq", "B": "gemini"}.get(ab_variant)
     payload = body.model_dump(exclude_none=True)
     team = authenticated.team
     policy = team.default_policy if team.default_policy in SUPPORTED_POLICIES else "cheapest"
@@ -377,6 +429,8 @@ async def chat_completions(
         team_id=str(team.id),
         route_policy=policy,
     )
+    if ab_variant is not None:
+        trace["request"] = {"ab_variant": ab_variant}
     prompt_trace_metadata: dict[str, Any] = {}
     if body.prompt_slug:
         prompt_statement = select(Prompt).where(
@@ -412,6 +466,14 @@ async def chat_completions(
             "prompt_slug": prompt.name,
             "prompt_version": prompt.version,
         }
+    if ab_variant is not None:
+        prompt_trace_metadata["ab_variant"] = ab_variant
+    routing_options: dict[str, Any] = {
+        "policy": policy,
+        "forced_provider": forced_provider,
+    }
+    if preferred_provider is not None:
+        routing_options["preferred_provider"] = preferred_provider
     for field in ("prompt_slug", "prompt_version", "prompt_variables"):
         payload.pop(field, None)
     raw_payload = {**payload, "messages": list(payload.get("messages", []))}
@@ -443,9 +505,13 @@ async def chat_completions(
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     embedding: list[float] | None = None
-    is_cacheable, cache_bypass_reason = is_cacheable_request(
-        raw_payload, request.headers
-    )
+    if ab_variant is not None:
+        is_cacheable = False
+        cache_bypass_reason = "A/B routing requires a provider call"
+    else:
+        is_cacheable, cache_bypass_reason = is_cacheable_request(
+            raw_payload, request.headers
+        )
     if not is_cacheable:
         logger.debug("Semantic cache bypassed: %s", cache_bypass_reason)
     if is_cacheable:
@@ -498,7 +564,8 @@ async def chat_completions(
                 },
             }
             routed = await router.stream(
-                stream_payload, policy=policy, forced_provider=forced_provider
+                stream_payload,
+                **routing_options,
             )
 
             async def events() -> AsyncIterator[str]:
@@ -599,7 +666,8 @@ async def chat_completions(
             )
 
         routed = await router.complete(
-            payload, policy=policy, forced_provider=forced_provider
+            payload,
+            **routing_options,
         )
     except ProvidersUnavailable as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
@@ -642,7 +710,8 @@ async def chat_completions(
         ]
         try:
             repaired = await router.complete(
-                repair_payload, policy=policy, forced_provider=forced_provider
+                repair_payload,
+                **routing_options,
             )
         except ProvidersUnavailable as error:
             raise HTTPException(status_code=503, detail=str(error)) from error

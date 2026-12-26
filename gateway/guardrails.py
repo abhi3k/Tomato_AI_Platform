@@ -6,6 +6,45 @@ from typing import Any
 from jsonschema import ValidationError, SchemaError
 from jsonschema.validators import validator_for
 
+_DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+
+_PII_CONTEXT_PATTERNS = (
+    (
+        re.compile(
+            r"आधार\s*(?:(?:कार्ड|नंबर|नम्बर|संख्या|आईडी|नं\.?|id)\s*)?"
+            r"[:：-]?\s*(?P<identifier>(?:\d{4}[\s-]?){2}\d{4})(?!\d)",
+            re.IGNORECASE,
+        ),
+        "[REDACTED_AADHAAR]",
+    ),
+    (
+        re.compile(
+            r"पैन\s*(?:(?:कार्ड|नंबर|नम्बर|आईडी|id)\s*)?[:：-]?\s*"
+            r"(?P<identifier>[A-Z]{5}\d{4}[A-Z])",
+            re.IGNORECASE,
+        ),
+        "[REDACTED_PAN]",
+    ),
+    (
+        re.compile(
+            r"(?:फ़ोन|फोन|मोबाइल|phone|mobile)\s*"
+            r"(?:(?:नंबर|नम्बर|number)\s*)?[:：-]?\s*"
+            r"(?P<identifier>(?:\+?91[\s-]?)?(?:0[\s-]?)?[6-9](?:[\s-]?\d){9})(?!\w)",
+            re.IGNORECASE,
+        ),
+        "[REDACTED_PHONE]",
+    ),
+    (
+        re.compile(
+            r"(?:ईमेल|e-?mail|email)\s*(?:(?:आईडी|id|address)\s*)?"
+            r"[:：-]?\s*(?P<identifier>"
+            r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})",
+            re.IGNORECASE,
+        ),
+        "[REDACTED_EMAIL]",
+    ),
+)
+
 _PII_PATTERNS = (
     (
         re.compile(r"(?<!\d)(?:\d{4}[\s-]?){2}\d{4}(?!\d)"),
@@ -28,11 +67,39 @@ _PII_PATTERNS = (
 )
 
 
+def _redact_pattern(
+    value: str,
+    pattern: re.Pattern[str],
+    replacement: str,
+    *,
+    group: str | None = None,
+) -> str:
+    normalized = value.translate(_DEVANAGARI_DIGITS)
+    matches = list(pattern.finditer(normalized))
+    if not matches:
+        return value
+
+    parts: list[str] = []
+    previous_end = 0
+    for match in matches:
+        start, end = match.span(group) if group else match.span()
+        if start < previous_end:
+            continue
+        parts.extend((value[previous_end:start], replacement))
+        previous_end = end
+    parts.append(value[previous_end:])
+    return "".join(parts)
+
+
 def redact_pii(value: Any) -> Any:
     if isinstance(value, str):
         redacted = value
+        for pattern, replacement in _PII_CONTEXT_PATTERNS:
+            redacted = _redact_pattern(
+                redacted, pattern, replacement, group="identifier"
+            )
         for pattern, replacement in _PII_PATTERNS:
-            redacted = pattern.sub(replacement, redacted)
+            redacted = _redact_pattern(redacted, pattern, replacement)
         return redacted
     if isinstance(value, list):
         return [redact_pii(item) for item in value]

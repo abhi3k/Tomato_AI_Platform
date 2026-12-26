@@ -34,6 +34,47 @@ def test_pii_redactor_masks_indian_identifiers_recursively() -> None:
     assert "ABCDE1234F" not in content
 
 
+def test_pii_redactor_masks_devanagari_aadhaar_and_phone_numbers() -> None:
+    prompt = (
+        "आधार नंबर १२३४ ५६७८ ९०१२, फ़ोन +९१ ९८७६५ ४३२१०, "
+        "मोबाइल ०९८७६५४३२१०"
+    )
+
+    redacted = redact_pii(prompt)
+
+    assert redacted.count("[REDACTED_AADHAAR]") == 1
+    assert redacted.count("[REDACTED_PHONE]") == 2
+    assert "१२३४ ५६७८ ९०१२" not in redacted
+    assert "९८७६५ ४३२१०" not in redacted
+    assert "०९८७६५४३२१०" not in redacted
+
+
+def test_pii_redactor_handles_mixed_hindi_english_support_prompt() -> None:
+    prompt = (
+        "नमस्ते, मेरा आधार कार्ड १२३४-५६७८-९०१२ है। "
+        "पैन ABCDE1234F, ईमेल: customer@example.in, "
+        "और फोन नंबर 9876543210."
+    )
+
+    redacted = redact_pii({"messages": [{"role": "user", "content": prompt}]})
+    content = redacted["messages"][0]["content"]
+
+    assert "[REDACTED_AADHAAR]" in content
+    assert "[REDACTED_PAN]" in content
+    assert "[REDACTED_EMAIL]" in content
+    assert "[REDACTED_PHONE]" in content
+    assert "१२३४-५६७८-९०१२" not in content
+    assert "ABCDE1234F" not in content
+    assert "customer@example.in" not in content
+    assert "9876543210" not in content
+
+
+def test_pii_redactor_preserves_unrelated_devanagari_numerals() -> None:
+    text = "मेरे पास ३ किताबें हैं।"
+
+    assert redact_pii(text) == text
+
+
 def test_blocked_topics_match_case_insensitively_across_messages() -> None:
     messages = [
         {"role": "system", "content": "Be helpful."},

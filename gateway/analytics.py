@@ -84,6 +84,66 @@ async def metrics_summary(
     }
 
 
+@router.get("/metrics/ab")
+async def metrics_ab(
+    authenticated: Annotated[AuthenticatedTeam, Depends(get_team)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    window_hours: Annotated[int, Query(ge=1, le=720)] = 24,
+) -> dict[str, Any]:
+    since = datetime.now(timezone.utc) - timedelta(hours=window_hours)
+    variant_column = Trace.request["ab_variant"].astext
+    try:
+        rows = (
+            await session.execute(
+                select(
+                    variant_column,
+                    func.count(Trace.id),
+                    func.percentile_cont(0.5).within_group(Trace.latency_ms),
+                    func.percentile_cont(0.95).within_group(Trace.latency_ms),
+                    func.count(Trace.id).filter(Trace.status != "completed"),
+                    func.avg(Trace.cost_inr),
+                    func.coalesce(func.sum(Trace.cost_inr), Decimal("0")),
+                )
+                .where(
+                    Trace.team_id == authenticated.team.id,
+                    Trace.created_at >= since,
+                    variant_column.in_(("A", "B")),
+                )
+                .group_by(variant_column)
+            )
+        ).all()
+    except SQLAlchemyError as error:
+        logger.exception("Could not calculate A/B analytics")
+        raise HTTPException(
+            status_code=503, detail="Analytics storage is unavailable"
+        ) from error
+
+    variants: dict[str, dict[str, Any]] = {
+        variant: {
+            "requests": 0,
+            "p50_latency_ms": 0.0,
+            "p95_latency_ms": 0.0,
+            "error_rate": 0.0,
+            "avg_cost_inr": "0",
+            "total_cost_inr": "0",
+        }
+        for variant in ("A", "B")
+    }
+    for variant, count, p50, p95, errors, average_cost, total_cost in rows:
+        if variant not in variants:
+            continue
+        requests = int(count or 0)
+        variants[variant] = {
+            "requests": requests,
+            "p50_latency_ms": float(p50 or 0),
+            "p95_latency_ms": float(p95 or 0),
+            "error_rate": int(errors or 0) / requests if requests else 0.0,
+            "avg_cost_inr": str(average_cost or Decimal("0")),
+            "total_cost_inr": str(total_cost or Decimal("0")),
+        }
+    return {"window_hours": window_hours, "variants": variants}
+
+
 @router.get("/traces")
 async def list_traces(
     authenticated: Annotated[AuthenticatedTeam, Depends(get_team)],

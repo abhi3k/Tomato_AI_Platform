@@ -155,13 +155,17 @@ class ProviderRouter:
         self.breaker = RedisCircuitBreaker(
             redis,
             threshold=circuit_threshold
-            or int(os.getenv("CIRCUIT_BREAKER_THRESHOLD", "1")),
+            or int(os.getenv("CIRCUIT_BREAKER_THRESHOLD", "3")),
             reset_seconds=circuit_reset_seconds
             or int(os.getenv("CIRCUIT_BREAKER_RESET_SECONDS", "30")),
         )
 
     def _ordered_providers(
-        self, model: str, policy: str, forced_provider: str | None
+        self,
+        model: str,
+        policy: str,
+        forced_provider: str | None,
+        preferred_provider: str | None = None,
     ) -> list[tuple[OpenAICompatibleProvider, str]]:
         requested = model
         preferred_name: str | None = None
@@ -186,6 +190,9 @@ class ProviderRouter:
         elif model_provider:
             names.remove(model_provider)
             names.insert(0, model_provider)
+        if preferred_provider in names:
+            names.remove(preferred_provider)
+            names.insert(0, preferred_provider)
         if forced_provider in names:
             names.remove(forced_provider)
             names.insert(0, forced_provider)
@@ -212,10 +219,13 @@ class ProviderRouter:
         *,
         policy: str,
         forced_provider: str | None = None,
+        preferred_provider: str | None = None,
     ) -> RoutedCompletion:
         requested_model = str(payload.get("model", "auto"))
         last_error: Exception | None = None
-        candidates = self._ordered_providers(requested_model, policy, forced_provider)
+        candidates = self._ordered_providers(
+            requested_model, policy, forced_provider, preferred_provider
+        )
         for provider_index, (provider, model) in enumerate(candidates):
             forced = provider.name == forced_provider
             if not getattr(provider, "available", True) and not forced:
@@ -258,10 +268,13 @@ class ProviderRouter:
         *,
         policy: str,
         forced_provider: str | None = None,
+        preferred_provider: str | None = None,
     ) -> RoutedStream:
         requested_model = str(payload.get("model", "auto"))
         last_error: Exception | None = None
-        candidates = self._ordered_providers(requested_model, policy, forced_provider)
+        candidates = self._ordered_providers(
+            requested_model, policy, forced_provider, preferred_provider
+        )
         for provider_index, (provider, model) in enumerate(candidates):
             forced = provider.name == forced_provider
             if not getattr(provider, "available", True) and not forced:
