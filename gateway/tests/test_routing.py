@@ -1,18 +1,36 @@
+import asyncio
 from typing import Any
 
 import httpx
 import pytest
 from openai import APIStatusError
 
-from gateway.routing import ProviderRouter
+from gateway.routing import ProviderRouter, RECORD_FAILURE_SCRIPT, RedisCircuitBreaker
 
 
 class MemoryRedis:
     def __init__(self) -> None:
         self.values: dict[str, int | str] = {}
+        self.ttls: dict[str, int] = {}
+        self.eval_lock = asyncio.Lock()
 
     async def exists(self, key: str) -> bool:
         return key in self.values
+
+    async def eval(self, script: str, key_count: int, *args: Any) -> int:
+        if script != RECORD_FAILURE_SCRIPT:
+            raise AssertionError("Unexpected Redis script")
+        failures_key, open_key = str(args[0]), str(args[1])
+        threshold, window_seconds, reset_seconds = map(int, args[2:5])
+        async with self.eval_lock:
+            count = int(self.values.get(failures_key, 0)) + 1
+            self.values[failures_key] = count
+            if count == 1:
+                self.ttls[failures_key] = window_seconds
+            if count >= threshold:
+                self.values[open_key] = "1"
+                self.ttls[open_key] = reset_seconds
+            return count
 
     async def incr(self, key: str) -> int:
         self.values[key] = int(self.values.get(key, 0)) + 1
@@ -27,6 +45,7 @@ class MemoryRedis:
     async def delete(self, *keys: str) -> None:
         for key in keys:
             self.values.pop(key, None)
+            self.ttls.pop(key, None)
 
 
 class FakeProvider:
@@ -63,6 +82,21 @@ class FakeProvider:
         if self.failure is not None:
             raise self.failure
         return {"provider": self.name, "model": model}
+
+
+class FakeStreamProvider(FakeProvider):
+    async def create_chat_completion(
+        self, payload: dict[str, Any], model: str
+    ) -> Any:
+        self.calls.append(model)
+
+        async def chunks():
+            yield {
+                "id": "chatcmpl-test",
+                "choices": [{"delta": {"content": "ok"}}],
+            }
+
+        return chunks()
 
 
 def provider_error(status_code: int) -> APIStatusError:
@@ -184,7 +218,7 @@ async def test_server_errors_and_timeouts_retry_with_exponential_backoff(
 
 
 @pytest.mark.asyncio
-async def test_forced_provider_failure_falls_back_without_breaker_penalty() -> None:
+async def test_forced_provider_failure_falls_back_and_records_breaker_failure() -> None:
     groq = FakeProvider("groq", default_model="groq-default")
     gemini = FakeProvider("gemini", default_model="gemini-3.5-flash-lite")
     redis = MemoryRedis()
@@ -199,5 +233,147 @@ async def test_forced_provider_failure_falls_back_without_breaker_penalty() -> N
     )
 
     assert result.provider == "gemini"
+    assert result.fallback_used is True
     assert groq.calls == []
-    assert not redis.values
+    assert redis.values["tomato:circuit:groq:failures"] == 1
+    assert "tomato:circuit:groq:open" not in redis.values
+
+
+@pytest.mark.asyncio
+async def test_chaos_failures_open_circuit_skip_until_expiry_then_recover() -> None:
+    redis = MemoryRedis()
+    gemini = FakeProvider("gemini", default_model="gemini-default")
+    groq = FakeProvider("groq", default_model="groq-default")
+    router = ProviderRouter(
+        redis,
+        [groq, gemini],
+        retry_attempts=1,
+        backoff_seconds=0,
+        circuit_threshold=3,
+        circuit_reset_seconds=30,
+    )
+    payload = {"model": "auto", "messages": []}
+    failures_key = "tomato:circuit:gemini:failures"
+    open_key = "tomato:circuit:gemini:open"
+
+    for _ in range(3):
+        result = await router.complete(
+            payload, policy="cheapest", forced_provider="gemini"
+        )
+        assert result.provider == "groq"
+        assert result.fallback_used is True
+
+    assert redis.values[failures_key] == 3
+    assert redis.values[open_key] == "1"
+    assert redis.ttls[open_key] == 30
+
+    forced_while_open = await router.complete(
+        payload, policy="cheapest", forced_provider="gemini"
+    )
+    assert forced_while_open.provider == "groq"
+    assert redis.values[failures_key] == 3
+
+    while_open = await router.complete(payload, policy="cheapest")
+    assert while_open.provider == "groq"
+    assert while_open.fallback_used is True
+    assert gemini.calls == []
+
+    redis.values.pop(open_key)
+    redis.ttls.pop(open_key)
+    recovered = await router.complete(payload, policy="cheapest")
+
+    assert recovered.provider == "gemini"
+    assert recovered.fallback_used is False
+    assert gemini.calls == ["gemini-default"]
+    assert failures_key not in redis.values
+    assert open_key not in redis.values
+
+
+@pytest.mark.asyncio
+async def test_stream_chaos_failure_records_circuit_and_falls_back() -> None:
+    redis = MemoryRedis()
+    gemini = FakeStreamProvider("gemini", default_model="gemini-default")
+    groq = FakeStreamProvider("groq", default_model="groq-default")
+    router = ProviderRouter(
+        redis,
+        [groq, gemini],
+        retry_attempts=1,
+        backoff_seconds=0,
+        circuit_threshold=1,
+    )
+
+    result = await router.stream(
+        {"model": "auto", "messages": [], "stream": True},
+        policy="cheapest",
+        forced_provider="gemini",
+    )
+    chunks = [chunk async for chunk in result.chunks]
+
+    assert result.provider == "groq"
+    assert result.fallback_used is True
+    assert chunks[0]["choices"][0]["delta"]["content"] == "ok"
+    assert gemini.calls == []
+    assert redis.values["tomato:circuit:gemini:failures"] == 1
+    assert redis.values["tomato:circuit:gemini:open"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_failures_open_breaker_atomically_and_preserve_ttl() -> None:
+    class ConcurrentFailureProvider(FakeProvider):
+        async def create_chat_completion(
+            self, payload: dict[str, Any], model: str
+        ) -> dict[str, str]:
+            self.calls.append(model)
+            await asyncio.sleep(0)
+            raise provider_error(503)
+
+    redis = MemoryRedis()
+    router = ProviderRouter(
+        redis,
+        [
+            ConcurrentFailureProvider("groq", default_model="groq-default"),
+            FakeProvider("gemini", default_model="gemini-default"),
+        ],
+        retry_attempts=1,
+        backoff_seconds=0,
+        circuit_threshold=3,
+        circuit_reset_seconds=17,
+    )
+    failures_key = "tomato:circuit:groq:failures"
+    open_key = "tomato:circuit:groq:open"
+    await router.breaker.record_failure("groq")
+    redis.ttls[failures_key] = 41
+
+    results = await asyncio.gather(
+        *(
+            router.complete(
+                {"model": "auto", "messages": []}, policy="fastest"
+            )
+            for _ in range(8)
+        )
+    )
+
+    assert all(result.provider == "gemini" for result in results)
+    assert redis.values[failures_key] == 9
+    assert redis.ttls[failures_key] == 41
+    assert redis.values[open_key] == "1"
+    assert redis.ttls[open_key] == 17
+
+
+@pytest.mark.asyncio
+async def test_success_clears_failure_and_open_circuit_keys() -> None:
+    redis = MemoryRedis()
+    breaker = RedisCircuitBreaker(
+        redis,
+        threshold=2,
+        reset_seconds=17,
+    )
+    await breaker.record_failure("groq")
+    await breaker.record_failure("groq")
+
+    await breaker.record_success("groq")
+
+    assert "tomato:circuit:groq:failures" not in redis.values
+    assert "tomato:circuit:groq:open" not in redis.values
+    assert "tomato:circuit:groq:failures" not in redis.ttls
+    assert "tomato:circuit:groq:open" not in redis.ttls

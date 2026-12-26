@@ -18,6 +18,17 @@ POLICY_ORDER: dict[str, tuple[str, str]] = {
     "best_quality": ("groq", "gemini"),
 }
 
+RECORD_FAILURE_SCRIPT = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+end
+if count >= tonumber(ARGV[1]) then
+    redis.call('SET', KEYS[2], '1', 'EX', tonumber(ARGV[3]))
+end
+return count
+"""
+
 
 class ProvidersUnavailable(Exception):
     pass
@@ -70,16 +81,17 @@ class RedisCircuitBreaker:
 
     async def record_failure(self, provider: str) -> None:
         failures_key = f"tomato:circuit:{provider}:failures"
+        open_key = f"tomato:circuit:{provider}:open"
         try:
-            count = int(await self.redis.incr(failures_key))
-            if count == 1:
-                await self.redis.expire(failures_key, self.window_seconds)
-            if count >= self.threshold:
-                await self.redis.set(
-                    f"tomato:circuit:{provider}:open",
-                    "1",
-                    ex=self.reset_seconds,
-                )
+            await self.redis.eval(
+                RECORD_FAILURE_SCRIPT,
+                2,
+                failures_key,
+                open_key,
+                self.threshold,
+                self.window_seconds,
+                self.reset_seconds,
+            )
         except RedisError:
             logger.warning("Redis circuit breaker unavailable while recording %s failure", provider)
 
@@ -143,7 +155,7 @@ class ProviderRouter:
         self.breaker = RedisCircuitBreaker(
             redis,
             threshold=circuit_threshold
-            or int(os.getenv("CIRCUIT_BREAKER_THRESHOLD", "3")),
+            or int(os.getenv("CIRCUIT_BREAKER_THRESHOLD", "1")),
             reset_seconds=circuit_reset_seconds
             or int(os.getenv("CIRCUIT_BREAKER_RESET_SECONDS", "30")),
         )
@@ -191,8 +203,8 @@ class ProviderRouter:
             ordered.append((provider, provider_model))
         return ordered
 
-    async def _is_circuit_open(self, provider: str, forced: bool) -> bool:
-        return False if forced else await self.breaker.is_open(provider)
+    async def _is_circuit_open(self, provider: str) -> bool:
+        return await self.breaker.is_open(provider)
 
     async def complete(
         self,
@@ -208,9 +220,10 @@ class ProviderRouter:
             forced = provider.name == forced_provider
             if not getattr(provider, "available", True) and not forced:
                 continue
-            if await self._is_circuit_open(provider.name, forced):
+            if await self._is_circuit_open(provider.name):
                 continue
             if forced:
+                await self.breaker.record_failure(provider.name)
                 last_error = ForcedProviderFailure(provider.name)
                 continue
             for attempt in range(self.retry_attempts):
@@ -253,9 +266,10 @@ class ProviderRouter:
             forced = provider.name == forced_provider
             if not getattr(provider, "available", True) and not forced:
                 continue
-            if await self._is_circuit_open(provider.name, forced):
+            if await self._is_circuit_open(provider.name):
                 continue
             if forced:
+                await self.breaker.record_failure(provider.name)
                 last_error = ForcedProviderFailure(provider.name)
                 continue
             for attempt in range(self.retry_attempts):
