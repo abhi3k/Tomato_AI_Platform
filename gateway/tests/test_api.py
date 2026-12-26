@@ -5,10 +5,11 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 from gateway.cache import EMBEDDING_DIMENSIONS
-from gateway.db.models import ApiKey, Prompt, SemanticCache, Team
+from gateway.db.models import ApiKey, EvalRun, Prompt, SemanticCache, Team
 from gateway.db.session import get_db_session
 from gateway.limits import AuthenticatedTeam
 from gateway.main import app, get_embedder, get_redis, get_router, get_team
@@ -340,6 +341,71 @@ async def test_bearer_auth_looks_up_api_key_hash_and_team() -> None:
     assert authenticated.team is team
     assert authenticated.api_key is api_key
     assert session.statements
+
+
+@pytest.mark.asyncio
+async def test_eval_worker_persists_gateway_output_and_trace_id() -> None:
+    from gateway.eval_worker import process_eval_run
+
+    run = EvalRun(
+        id=uuid.uuid4(),
+        team_id=uuid.uuid4(),
+        name="support-assistant:v1-v1",
+        status="pending",
+        config={
+            "slug": "support-assistant",
+            "versions": {"1": "Be concise"},
+            "dataset": [{"input": "Say ok", "expected_output": '{"answer":"ok"}'}],
+        },
+    )
+    session = FakeSession(cached_response=run)
+    _, redis, router = override_chat_dependencies(session=session)
+    router.response_content = '{"answer":"ok"}'
+    get_authenticated_team = app.dependency_overrides[get_team]
+
+    async def require_eval_bearer(request: Request) -> Any:
+        assert request.headers.get("authorization") == "Bearer test-key"
+        return get_authenticated_team()
+
+    app.dependency_overrides[get_team] = require_eval_bearer
+
+    class EvalProvider:
+        name = "groq"
+        default_model = "groq-test"
+        available = True
+
+        async def create_chat_completion(
+            self, payload: dict[str, Any], model: str
+        ) -> dict[str, Any]:
+            raise AssertionError("Gateway-backed eval should not call providers directly")
+
+        async def close(self) -> None:
+            return None
+
+    try:
+        await process_eval_run(
+            run.id,
+            app.state.session_factory,
+            providers_factory=lambda: [EvalProvider()],
+            app=app,
+            bearer_token="test-key",
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert run.status == "completed"
+    provider_result = run.results["comparisons"]["v1"]["providers"]["groq"]
+    assert provider_result["samples"] == 1
+    sample = provider_result["sample_results"][0]
+    assert sample["input"] == "Say ok"
+    assert sample["expected_output"] == '{"answer":"ok"}'
+    assert sample["actual_output"] == '{"answer":"ok"}'
+    assert sample["exact_match"] is True
+    assert sample["trace_id"]
+    assert router.payloads[0]["model"] == "groq/groq-test"
+    assert router.payloads[0]["temperature"] == 0
+    assert redis.events[0][1]["request_id"] == sample["trace_id"]
+    assert redis.events[0][1]["cache_hit"] == "false"
 
 
 @pytest.mark.asyncio

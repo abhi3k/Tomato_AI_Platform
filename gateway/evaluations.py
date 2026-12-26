@@ -2,7 +2,7 @@ import logging
 import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +37,7 @@ async def start_eval_run(
     background_tasks: BackgroundTasks,
     authenticated: Annotated[AuthenticatedTeam, Depends(get_team)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    authorization: Annotated[str | None, Header()] = None,
 ) -> dict[str, Any]:
     version_order = (body.v1, body.v2)
     versions = set(version_order)
@@ -91,10 +92,15 @@ async def start_eval_run(
             status_code=503, detail="Evaluation storage is unavailable"
         ) from error
 
+    scheme, separator, bearer_token = (authorization or "").partition(" ")
+    if not separator or scheme.lower() != "bearer" or not bearer_token.strip():
+        bearer_token = None
     background_tasks.add_task(
         process_eval_run,
         run.id,
         request.app.state.session_factory,
+        app=request.app,
+        bearer_token=bearer_token.strip() if bearer_token else None,
     )
     return {"id": str(run.id), "status": run.status}
 

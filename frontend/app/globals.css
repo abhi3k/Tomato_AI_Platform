@@ -775,6 +775,44 @@ h3 {
   font-size: 9px;
 }
 
+.sample-results {
+  margin-top: 12px;
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.sample-results summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.sample-results ol {
+  display: grid;
+  gap: 12px;
+  margin: 10px 0 0;
+  padding-left: 20px;
+}
+
+.sample-results li {
+  padding-left: 2px;
+}
+
+.sample-output-block {
+  margin-top: 8px;
+}
+
+.sample-output-block pre {
+  margin: 4px 0 0;
+  padding: 8px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  border-radius: 6px;
+  background: #f5f7f5;
+  color: #53625a;
+  font-family: "DM Mono", monospace;
+  font-size: 10px;
+}
+
 .error-note {
   margin: 7px 0 0;
   color: var(--red);

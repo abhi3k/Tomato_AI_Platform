@@ -134,6 +134,38 @@ function ComparisonResults({ run }) {
                 <span>p95 {metricValue(result.p95_latency_ms, " ms")}</span>
                 <span>{spendValue(result.cost_inr)}</span>
               </div>
+              {Array.isArray(result.sample_results) && result.sample_results.length > 0 && (
+                <details className="sample-results">
+                  <summary>Sample outputs · {result.sample_results.length} cases</summary>
+                  <ol>
+                    {result.sample_results.map((sample, sampleIndex) => (
+                      <li key={`${sample.trace_id || "sample"}-${sampleIndex}`}>
+                        <div className="provider-heading">
+                          <span className={`trace-status ${sample.exact_match ? "ok" : "bad"}`}>
+                            {sample.exact_match ? "Match" : "Mismatch"}
+                          </span>
+                          <span>{metricValue(sample.latency_ms, " ms")}</span>
+                          {sample.trace_id && (
+                            <a href={`#trace-${sample.trace_id}`}>View trace</a>
+                          )}
+                        </div>
+                        <div className="sample-output-block">
+                          <strong>Input</strong>
+                          <pre>{sample.input}</pre>
+                        </div>
+                        <div className="sample-output-block">
+                          <strong>Expected</strong>
+                          <pre>{sample.expected_output}</pre>
+                        </div>
+                        <div className="sample-output-block">
+                          <strong>Actual</strong>
+                          <pre>{sample.actual_output}</pre>
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                </details>
+              )}
               {result.errors > 0 && (
                 <p className="error-note">{result.errors} provider errors</p>
               )}

@@ -42,6 +42,11 @@ async def test_eval_scores_both_versions_and_providers() -> None:
     assert set(results["comparisons"]) == {"v1", "v2"}
     assert results["comparisons"]["v1"]["providers"]["groq"]["json_validity"] == 1
     assert results["comparisons"]["v1"]["providers"]["groq"]["exact_match_accuracy"] == 0.5
+    groq_result = results["comparisons"]["v1"]["providers"]["groq"]
+    assert groq_result["samples"] == 2
+    assert len(groq_result["sample_results"]) == 2
+    assert groq_result["sample_results"][0]["actual_output"] == '{"answer":"ok"}'
+    assert groq_result["sample_results"][0]["trace_id"] is None
     assert results["comparisons"]["v2"]["providers"]["gemini"]["json_validity"] == 0
     assert results["comparisons"]["v2"]["providers"]["gemini"]["errors"] == 0
     assert len(groq.payloads) == 4

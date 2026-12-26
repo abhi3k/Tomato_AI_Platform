@@ -10,6 +10,8 @@ from decimal import Decimal
 from statistics import mean
 from typing import Any
 
+import httpx
+from starlette.types import ASGIApp
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -46,116 +48,174 @@ async def evaluate_comparison(
     versions: dict[str, str],
     dataset: list[dict[str, Any]],
     providers: Sequence[OpenAICompatibleProvider],
+    app: ASGIApp | None = None,
+    bearer_token: str | None = None,
 ) -> dict[str, Any]:
     provider_semaphores = {
         provider.name: asyncio.Semaphore(5) for provider in providers
     }
 
-    async def evaluate_sample(
-        *,
-        version: str,
-        prompt: str,
-        item: dict[str, Any],
-        provider: OpenAICompatibleProvider,
-    ) -> dict[str, Any]:
-        raw_output = ""
-        cost = Decimal("0")
-        started = time.perf_counter()
-        try:
-            if not getattr(provider, "available", True):
-                raise RuntimeError(f"{provider.name} is not configured")
-            render_vars = {"input": item["input"], **(item.get("variables") or {})}
-            system_prompt = render_prompt_template(prompt, render_vars)
-            async with provider_semaphores[provider.name]:
-                started = time.perf_counter()
-                response = await provider.create_chat_completion(
-                    {
-                        "messages": [
-                            {"role": "system", "content": redact_pii(system_prompt)},
-                            {"role": "user", "content": redact_pii(item["input"])},
-                        ],
-                        "temperature": 0,
-                    },
-                    provider.default_model,
-                )
-            content = response_content(response)
-            raw_output = redact_pii(content) if isinstance(content, str) else ""
-            input_tokens, output_tokens = completion_usage(response)
-            cost = completion_cost_inr(
-                provider.default_model, input_tokens, output_tokens
-            )
+    async def evaluate_with_client(
+        gateway_client: httpx.AsyncClient | None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        async def evaluate_sample(
+            *,
+            version: str,
+            prompt: str,
+            item: dict[str, Any],
+            provider: OpenAICompatibleProvider,
+        ) -> dict[str, Any]:
+            raw_output = ""
+            trace_id: str | None = None
+            cost = Decimal("0")
+            started = time.perf_counter()
+            redacted_input = redact_pii(item["input"])
+            redacted_expected = redact_pii(item["expected_output"])
             try:
-                json.loads(raw_output)
-                valid_json = True
-            except json.JSONDecodeError:
-                valid_json = False
-            exact_match = _normalized_output(raw_output) == _normalized_output(
-                redact_pii(item["expected_output"])
-            )
-            error = False
-        except Exception:
-            logger.exception(
-                "Provider %s failed evaluation sample for %s v%s",
-                provider.name,
-                slug,
-                version,
-            )
-            valid_json = False
-            exact_match = False
-            error = True
-        return {
-            "latency_ms": int((time.perf_counter() - started) * 1000),
-            "cost": cost,
-            "valid_json": valid_json,
-            "exact_match": exact_match,
-            "error": error,
-        }
-
-    async def evaluate_provider(
-        version: str,
-        prompt: str,
-        provider: OpenAICompatibleProvider,
-    ) -> tuple[str, dict[str, Any]]:
-        samples = await asyncio.gather(
-            *(
-                evaluate_sample(
-                    version=version,
-                    prompt=prompt,
-                    item=item,
-                    provider=provider,
+                if not getattr(provider, "available", True):
+                    raise RuntimeError(f"{provider.name} is not configured")
+                render_vars = {"input": item["input"], **(item.get("variables") or {})}
+                system_prompt = render_prompt_template(prompt, render_vars)
+                async with provider_semaphores[provider.name]:
+                    started = time.perf_counter()
+                    if gateway_client is not None:
+                        response = await gateway_client.post(
+                            "/v1/chat/completions",
+                            headers={
+                                "Authorization": f"Bearer {bearer_token}",
+                                "Cache-Control": "no-cache",
+                            },
+                            json={
+                                "model": f"{provider.name}/{provider.default_model}",
+                                "messages": [
+                                    {
+                                        "role": "system",
+                                        "content": redact_pii(system_prompt),
+                                    },
+                                    {"role": "user", "content": redacted_input},
+                                ],
+                                "temperature": 0,
+                            },
+                        )
+                        trace_id = response.headers.get("X-Request-ID")
+                        response.raise_for_status()
+                        data = response.json()
+                        raw_output = redact_pii(response_content(data) or "")
+                        input_tokens, output_tokens = completion_usage(data)
+                    else:
+                        direct_response = await provider.create_chat_completion(
+                            {
+                                "messages": [
+                                    {
+                                        "role": "system",
+                                        "content": redact_pii(system_prompt),
+                                    },
+                                    {"role": "user", "content": redacted_input},
+                                ],
+                                "temperature": 0,
+                            },
+                            provider.default_model,
+                        )
+                        content = response_content(direct_response)
+                        raw_output = (
+                            redact_pii(content) if isinstance(content, str) else ""
+                        )
+                        input_tokens, output_tokens = completion_usage(direct_response)
+                cost = completion_cost_inr(
+                    provider.default_model, input_tokens, output_tokens
                 )
-                for item in dataset
+                try:
+                    json.loads(raw_output)
+                    valid_json = True
+                except json.JSONDecodeError:
+                    valid_json = False
+                exact_match = _normalized_output(raw_output) == _normalized_output(
+                    redacted_expected
+                )
+                error = False
+            except Exception:
+                logger.exception(
+                    "Provider %s failed evaluation sample for %s v%s",
+                    provider.name,
+                    slug,
+                    version,
+                )
+                valid_json = False
+                exact_match = False
+                error = True
+            return {
+                "input": redacted_input,
+                "expected_output": redacted_expected,
+                "actual_output": raw_output,
+                "latency_ms": int((time.perf_counter() - started) * 1000),
+                "cost": cost,
+                "cost_inr": str(cost.quantize(Decimal("0.00000001"))),
+                "trace_id": trace_id,
+                "valid_json": valid_json,
+                "exact_match": exact_match,
+                "error": error,
+            }
+
+        async def evaluate_provider(
+            version: str,
+            prompt: str,
+            provider: OpenAICompatibleProvider,
+        ) -> tuple[str, dict[str, Any]]:
+            samples = await asyncio.gather(
+                *(
+                    evaluate_sample(
+                        version=version,
+                        prompt=prompt,
+                        item=item,
+                        provider=provider,
+                    )
+                    for item in dataset
+                )
+            )
+            sample_count = len(samples)
+            latencies = [sample["latency_ms"] for sample in samples]
+            costs = [sample["cost"] for sample in samples]
+            provider_result = {
+                "model": provider.default_model,
+                "json_validity": round(
+                    sum(sample["valid_json"] for sample in samples) / sample_count, 4
+                ),
+                "exact_match_accuracy": round(
+                    sum(sample["exact_match"] for sample in samples) / sample_count, 4
+                ),
+                "p50_latency_ms": _percentile(latencies, 0.5),
+                "p95_latency_ms": _percentile(latencies, 0.95),
+                "avg_latency_ms": round(mean(latencies), 2) if latencies else 0,
+                "cost_inr": str(
+                    sum(costs, Decimal("0")).quantize(Decimal("0.00000001"))
+                ),
+                "errors": sum(sample["error"] for sample in samples),
+                "samples": sample_count,
+                "sample_results": [
+                    {key: value for key, value in sample.items() if key != "cost"}
+                    for sample in samples
+                ],
+            }
+            return version, {provider.name: provider_result}
+
+        return list(
+            await asyncio.gather(
+                *(
+                    evaluate_provider(version, prompt, provider)
+                    for version, prompt in versions.items()
+                    for provider in providers
+                )
             )
         )
-        sample_count = len(samples)
-        latencies = [sample["latency_ms"] for sample in samples]
-        costs = [sample["cost"] for sample in samples]
-        provider_result = {
-            "model": provider.default_model,
-            "json_validity": round(
-                sum(sample["valid_json"] for sample in samples) / sample_count, 4
-            ),
-            "exact_match_accuracy": round(
-                sum(sample["exact_match"] for sample in samples) / sample_count, 4
-            ),
-            "p50_latency_ms": _percentile(latencies, 0.5),
-            "p95_latency_ms": _percentile(latencies, 0.95),
-            "avg_latency_ms": round(mean(latencies), 2) if latencies else 0,
-            "cost_inr": str(
-                sum(costs, Decimal("0")).quantize(Decimal("0.00000001"))
-            ),
-            "errors": sum(sample["error"] for sample in samples),
-            "samples": sample_count,
-        }
-        return version, {provider.name: provider_result}
 
-    grouped_results = await asyncio.gather(
-        *(
-            evaluate_provider(version, prompt, provider)
-            for version, prompt in versions.items()
-            for provider in providers
-        )
-    )
+    if app is not None and bearer_token:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://tomato-gateway",
+        ) as gateway_client:
+            grouped_results = await evaluate_with_client(gateway_client)
+    else:
+        grouped_results = await evaluate_with_client(None)
     results_by_version: dict[str, dict[str, Any]] = {}
     for version, provider_result in grouped_results:
         results_by_version.setdefault(version, {}).update(provider_result)
@@ -178,6 +238,9 @@ async def process_eval_run(
     run_id: uuid.UUID,
     session_factory: async_sessionmaker[AsyncSession],
     providers_factory: Callable[[], Sequence[OpenAICompatibleProvider]] | None = None,
+    *,
+    app: ASGIApp | None = None,
+    bearer_token: str | None = None,
 ) -> None:
     async with session_factory() as session:
         async with session.begin():
@@ -200,6 +263,8 @@ async def process_eval_run(
                 versions=config["versions"],
                 dataset=config["dataset"],
                 providers=providers,
+                app=app,
+                bearer_token=bearer_token,
             )
         finally:
             await asyncio.gather(*(provider.close() for provider in providers))

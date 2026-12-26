@@ -200,8 +200,16 @@ def test_eval_run_persists_config_and_schedules_background_job(
     client, session, redis, team = api_client
     scheduled: list[uuid.UUID] = []
 
-    async def fake_process_eval_run(run_id: uuid.UUID, _session_factory: Any) -> None:
+    async def fake_process_eval_run(
+        run_id: uuid.UUID,
+        _session_factory: Any,
+        *,
+        app: Any,
+        bearer_token: str | None,
+    ) -> None:
         scheduled.append(run_id)
+        assert app is not None
+        assert bearer_token == "test-key"
 
     monkeypatch.setattr(
         "gateway.evaluations.process_eval_run", fake_process_eval_run
@@ -227,6 +235,7 @@ def test_eval_run_persists_config_and_schedules_background_job(
 
     response = client.post(
         "/api/evals/run",
+        headers={"Authorization": "Bearer test-key"},
         json={
             "slug": "support-assistant",
             "v1": 1,
