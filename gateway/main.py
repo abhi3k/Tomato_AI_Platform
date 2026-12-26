@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -32,7 +33,7 @@ from .cache import (
 from .cache_safety import is_cacheable_request
 from .analytics import router as analytics_router
 from .agent_api import router as agent_router
-from .db.models import ApiKey, Team
+from .db.models import ApiKey, Prompt, Team
 from .db.migrations import ensure_team_constraint_schema
 from .db.session import create_database_engine, get_db_session
 from .evaluations import router as evaluations_router
@@ -44,7 +45,10 @@ from .limits import (
 )
 from .providers import GeminiProvider, GroqProvider
 from .orders import ensure_orders_schema, seed_orders
-from .prompt_registry import router as prompt_registry_router
+from .prompt_registry import (
+    render_prompt_template,
+    router as prompt_registry_router,
+)
 from .guardrails import (
     find_blocked_topic,
     json_schema_validation_error,
@@ -354,12 +358,52 @@ async def chat_completions(
         team_id=str(team.id),
         route_policy=policy,
     )
+    prompt_trace_metadata: dict[str, Any] = {}
+    if body.prompt_slug:
+        prompt_statement = select(Prompt).where(
+            Prompt.team_id == team.id,
+            Prompt.name == body.prompt_slug,
+        )
+        if body.prompt_version is None:
+            prompt_statement = prompt_statement.where(Prompt.active.is_(True))
+        else:
+            prompt_statement = prompt_statement.where(
+                Prompt.version == body.prompt_version
+            )
+        try:
+            prompt = await session.scalar(prompt_statement)
+        except SQLAlchemyError as error:
+            logger.exception("Could not resolve prompt for chat completion")
+            raise HTTPException(
+                status_code=503, detail="Prompt storage is unavailable"
+            ) from error
+        if prompt is None:
+            raise HTTPException(status_code=404, detail="Prompt not found")
+        try:
+            rendered_prompt = render_prompt_template(
+                prompt.content, body.prompt_variables
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        payload["messages"] = [
+            {"role": "system", "content": rendered_prompt},
+            *payload.get("messages", []),
+        ]
+        prompt_trace_metadata = {
+            "prompt_slug": prompt.name,
+            "prompt_version": prompt.version,
+        }
+    for field in ("prompt_slug", "prompt_version", "prompt_variables"):
+        payload.pop(field, None)
+    raw_payload = {**payload, "messages": list(payload.get("messages", []))}
     user_messages = [
-        message for message in body.messages if message.get("role") == "user"
+        message for message in payload["messages"] if message.get("role") == "user"
     ]
     blocked_topic = find_blocked_topic(user_messages, team.blocked_topics)
     if blocked_topic is not None:
-        trace["request"] = redact_pii(payload)
+        trace_request = redact_pii(payload)
+        trace_request.update(prompt_trace_metadata)
+        trace["request"] = trace_request
         return JSONResponse(
             status_code=400,
             content={
@@ -370,15 +414,16 @@ async def chat_completions(
                 }
             },
         )
-    payload["messages"] = redact_pii(body.messages)
-    trace["request"] = redact_pii(payload)
+    payload["messages"] = redact_pii(payload["messages"])
+    trace_request = redact_pii(payload)
+    trace_request.update(prompt_trace_metadata)
+    trace["request"] = trace_request
     try:
         schema = requested_json_schema(payload.get("response_format"))
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     embedding: list[float] | None = None
-    raw_payload = body.model_dump(exclude_none=True)
     is_cacheable, cache_bypass_reason = is_cacheable_request(
         raw_payload, request.headers
     )

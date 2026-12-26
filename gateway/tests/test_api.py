@@ -1,13 +1,14 @@
-from decimal import Decimal
-from contextlib import asynccontextmanager
-from typing import Any
+import json
 import uuid
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from gateway.cache import EMBEDDING_DIMENSIONS
-from gateway.db.models import ApiKey, Team
+from gateway.db.models import ApiKey, Prompt, SemanticCache, Team
 from gateway.db.session import get_db_session
 from gateway.limits import AuthenticatedTeam
 from gateway.main import app, get_embedder, get_redis, get_router, get_team
@@ -109,6 +110,7 @@ class FakeSession:
         self.cached_response = cached_response
         self.auth_row = auth_row
         self.statements: list[Any] = []
+        self.scalar_values: list[Any] = []
 
     def begin(self) -> "FakeSession":
         return self
@@ -127,8 +129,10 @@ class FakeSession:
             if isinstance(entity, Team) and entity.id is None:
                 entity.id = uuid.uuid4()
 
-    async def scalar(self, statement: Any) -> str | None:
+    async def scalar(self, statement: Any) -> Any:
         self.statements.append(statement)
+        if self.scalar_values:
+            return self.scalar_values.pop(0)
         return self.cached_response
 
     async def execute(self, statement: Any) -> Any:
@@ -239,6 +243,7 @@ def override_chat_dependencies(
             "blocked_topics": blocked_topics or [],
         },
     )()
+    fake_session.team_id = team.id
     api_key = type("ApiKeyContext", (), {"id": uuid.uuid4(), "rpm": rpm})()
     app.dependency_overrides[get_team] = lambda: AuthenticatedTeam(team, api_key)
     app.dependency_overrides[get_router] = lambda: fake_router
@@ -703,6 +708,128 @@ def test_semantic_cache_hit_skips_provider_and_counts_metric() -> None:
     assert trace["completion_tokens"] == "0"
     assert trace["total_tokens"] == "0"
     assert trace["cost_inr"] == "0.000000"
+
+
+def test_chat_resolves_active_prompt_before_and_after_promotion() -> None:
+    session, redis, router = override_chat_dependencies()
+    team_id = session.team_id
+    prompt_v1 = Prompt(
+        team_id=team_id,
+        name="support-assistant",
+        content="Version one: answer {{topic}} in a {{tone}} style.",
+        version=1,
+        active=True,
+    )
+    prompt_v2 = Prompt(
+        team_id=team_id,
+        name="support-assistant",
+        content="Version two: answer {{topic}} as {{tone}}.",
+        version=2,
+        active=False,
+    )
+
+    try:
+        session.scalar_values = [prompt_v1, None]
+        with TestClient(app) as client:
+            first = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "model": "auto",
+                    "prompt_slug": "support-assistant",
+                    "prompt_variables": {"topic": "weather", "tone": "brief"},
+                },
+            )
+        assert first.status_code == 200
+        assert router.payloads[0]["messages"][0]["content"] == (
+            "Version one: answer weather in a brief style."
+        )
+        assert not {
+            "prompt_slug",
+            "prompt_version",
+            "prompt_variables",
+        }.intersection(router.payloads[0])
+        first_trace = json.loads(redis.events[-1][1]["request"])
+        assert first_trace["prompt_slug"] == "support-assistant"
+        assert first_trace["prompt_version"] == 1
+
+        session.scalar_values = [prompt_v2, None]
+        with TestClient(app) as client:
+            explicit_version = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "model": "auto",
+                    "prompt_slug": "support-assistant",
+                    "prompt_version": 2,
+                    "prompt_variables": {"topic": "weather", "tone": "brief"},
+                },
+            )
+        assert explicit_version.status_code == 200
+        assert router.payloads[1]["messages"][0]["content"] == (
+            "Version two: answer weather as brief."
+        )
+        assert json.loads(redis.events[-1][1]["request"])["prompt_version"] == 2
+
+        session.scalar_values = [prompt_v2]
+        with TestClient(app) as client:
+            promoted = client.post("/api/prompts/support-assistant/promote/2")
+        assert promoted.status_code == 200
+
+        session.scalar_values = [prompt_v2, None]
+        with TestClient(app) as client:
+            second = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={
+                    "model": "auto",
+                    "prompt_slug": "support-assistant",
+                    "prompt_variables": {"topic": "weather", "tone": "brief"},
+                },
+            )
+        assert second.status_code == 200
+        assert router.payloads[2]["messages"][0]["content"] == (
+            "Version two: answer weather as brief."
+        )
+        second_trace = json.loads(redis.events[-1][1]["request"])
+        assert second_trace["prompt_version"] == 2
+        assert any(isinstance(entity, SemanticCache) for entity in session.entities)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_chat_prompt_returns_400_for_missing_variables_and_404_when_missing() -> None:
+    session, _, router = override_chat_dependencies()
+    prompt = Prompt(
+        team_id=session.team_id,
+        name="support-assistant",
+        content="Answer {{question}}.",
+        version=1,
+        active=True,
+    )
+    try:
+        session.scalar_values = [prompt]
+        with TestClient(app) as client:
+            missing_variable = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={"model": "auto", "prompt_slug": "support-assistant"},
+            )
+
+        session.scalar_values = [None]
+        with TestClient(app) as client:
+            missing_prompt = client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer test-key"},
+                json={"model": "auto", "prompt_slug": "missing-prompt"},
+            )
+
+        assert missing_variable.status_code == 400
+        assert "question" in missing_variable.json()["detail"]
+        assert missing_prompt.status_code == 404
+        assert not router.payloads
+    finally:
+        app.dependency_overrides.clear()
 
 
 def test_pii_is_redacted_before_provider_and_in_trace() -> None:

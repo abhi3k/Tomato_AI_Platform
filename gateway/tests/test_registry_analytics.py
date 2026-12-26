@@ -12,6 +12,7 @@ from gateway.db.models import ApiKey, EvalRun, Prompt, Team, Trace
 from gateway.db.session import get_db_session
 from gateway.limits import AuthenticatedTeam
 from gateway.main import app
+from gateway.prompt_registry import extract_prompt_variables, render_prompt_template
 
 
 class FakeResult:
@@ -111,7 +112,11 @@ def test_prompt_registry_versions_and_promotion(api_client: Any) -> None:
     session.scalar_values = [None, None, 1, uuid.uuid4()]
 
     first = client.post(
-        "/api/prompts", json={"slug": "support-assistant", "content": "Prompt v1"}
+        "/api/prompts",
+        json={
+            "slug": "support-assistant",
+            "content": "Prompt for {{ customer }}",
+        },
     )
     second = client.post(
         "/api/prompts", json={"slug": "support-assistant", "content": "Prompt v2"}
@@ -130,12 +135,63 @@ def test_prompt_registry_versions_and_promotion(api_client: Any) -> None:
     assert first.status_code == 201
     assert first.json()["version"] == 1
     assert first.json()["active"] is True
+    assert first.json()["variables"] == ["customer"]
     assert second.status_code == 201
     assert second.json()["version"] == 2
     assert second.json()["active"] is False
     assert promoted.status_code == 200
     assert promoted.json()["active"] is True
     assert session.commits == 3
+
+
+def test_prompt_template_variable_extraction_and_rendering() -> None:
+    content = "Hello {{ name }}, order {{order_id}}; welcome back {{name}}."
+
+    assert extract_prompt_variables(content) == ["name", "order_id"]
+    assert render_prompt_template(
+        content, {"name": "Asha", "order_id": 42}
+    ) == "Hello Asha, order 42; welcome back Asha."
+    assert render_prompt_template("No variables here.", None) == "No variables here."
+
+    with pytest.raises(ValueError, match="name, order_id"):
+        render_prompt_template(content, {})
+
+
+def test_prompt_render_endpoint_uses_active_prompt_and_rejects_missing_variables(
+    api_client: Any,
+) -> None:
+    client, session, _redis, team = api_client
+    prompt = Prompt(
+        team_id=team.id,
+        name="support-assistant",
+        content="Answer {{ question }} for {{ customer }}.",
+        version=2,
+        active=True,
+    )
+    session.scalar_values = [prompt, prompt, None]
+
+    rendered = client.post(
+        "/api/prompts/support-assistant/render",
+        json={"variables": {"question": "What is 2+2?", "customer": "Asha"}},
+    )
+    missing = client.post(
+        "/api/prompts/support-assistant/render",
+        json={"version": 2, "variables": {"question": "What is 2+2?"}},
+    )
+    not_found = client.post(
+        "/api/prompts/not-found/render",
+        json={"variables": {}},
+    )
+
+    assert rendered.status_code == 200
+    assert rendered.json() == {
+        "slug": "support-assistant",
+        "version": 2,
+        "rendered_content": "Answer What is 2+2? for Asha.",
+    }
+    assert missing.status_code == 400
+    assert "customer" in missing.json()["detail"]
+    assert not_found.status_code == 404
 
 
 def test_eval_run_persists_config_and_schedules_background_job(
@@ -175,7 +231,16 @@ def test_eval_run_persists_config_and_schedules_background_job(
             "slug": "support-assistant",
             "v1": 1,
             "v2": 2,
-            "dataset": [{"input": "2+2?", "expected_output": "4"}],
+            "dataset": [
+                {
+                    "input": "2+2?",
+                    "expected_output": "4",
+                    "variables": {
+                        "order_status": "shipped",
+                        "phone": "9876543210",
+                    },
+                }
+            ],
         },
     )
 
@@ -183,6 +248,10 @@ def test_eval_run_persists_config_and_schedules_background_job(
     assert response.json()["status"] == "pending"
     run = next(entity for entity in session.entities if isinstance(entity, EvalRun))
     assert run.config["versions"] == {"1": "Be concise", "2": "Be accurate"}
+    assert run.config["dataset"][0]["variables"] == {
+        "order_status": "shipped",
+        "phone": "[REDACTED_PHONE]",
+    }
     assert scheduled == [run.id]
     assert not redis.jobs
 

@@ -524,16 +524,22 @@ row per team/slug. `POST /api/prompts/{slug}/promote/{version}` turns off the
 currently active version and activates the selected one; it changes database
 state without deploying the gateway.
 
-The registry only stores and returns prompt content. There is **no variable
-interpolation implementation**, no template syntax, and the chat endpoint
-does not fetch an active prompt by slug. Promotion therefore changes registry
-metadata but does not automatically alter the prompts sent to chat completions.
-Clients must fetch/insert content themselves if they want to use a registry
-prompt.
+Prompt content supports `{{variable_name}}` placeholders; names may contain
+letters, digits, and underscores, and surrounding inner whitespace is allowed.
+Prompt responses include the unique variable names in appearance order.
+`POST /api/prompts/{slug}/render` renders a selected version (or the active
+version by default); missing variables return HTTP 400 and missing prompts
+return HTTP 404. `POST /v1/chat/completions` can resolve an active prompt with
+`prompt_slug`, or a specific version with `prompt_version`, and accepts
+`prompt_variables`. The gateway prepends the rendered system message, strips
+these registry-only fields before calling the provider, and records the slug
+and version in the trace request. Without `prompt_slug`, standard
+OpenAI-compatible chat requests retain their existing behavior.
 
 `POST /api/evals/run` resolves both versions for the authenticated team,
-stores their content and a PII-redacted dataset in `eval_runs.config`, commits
-the pending run, then schedules `process_eval_run` through FastAPI
+stores their content and a PII-redacted dataset (including optional
+per-item template variables) in `eval_runs.config`, commits the pending run,
+then schedules `process_eval_run` through FastAPI
 `BackgroundTasks`. It does not push a job to Redis. Eval datasets accept 1–10
 items; the evaluator runs samples concurrently with a per-provider limit of
 five and updates the run's status/results in PostgreSQL. Vercel runs this work
@@ -542,7 +548,8 @@ in-process work, not a durable queue.
 
 `evaluate_comparison` runs each dataset item for each prompt version and each
 provider (Groq and Gemini), directly through the provider adapters. Results
-contain:
+render each prompt with the dataset's `input` plus optional custom variables;
+the user message remains the dataset input. Results contain:
 
 * `json_validity`: count of outputs accepted by Python `json.loads`, divided
   by dataset size. Errors count as invalid.

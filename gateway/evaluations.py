@@ -68,6 +68,11 @@ async def start_eval_run(
                     {
                         "input": redact_pii(item.input),
                         "expected_output": redact_pii(item.expected_output),
+                        **(
+                            {"variables": redact_pii(item.variables)}
+                            if item.variables is not None
+                            else {}
+                        ),
                     }
                     for item in body.dataset
                 ],

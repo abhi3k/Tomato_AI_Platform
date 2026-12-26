@@ -46,3 +46,25 @@ async def test_eval_scores_both_versions_and_providers() -> None:
     assert results["comparisons"]["v2"]["providers"]["gemini"]["errors"] == 0
     assert len(groq.payloads) == 4
     assert groq.payloads[0]["messages"][0]["content"] == "Be clear"
+
+
+@pytest.mark.asyncio
+async def test_eval_renders_input_and_custom_template_variables() -> None:
+    provider = FakeProvider("groq", '{"answer":"ok"}')
+
+    await evaluate_comparison(
+        slug="support-assistant",
+        versions={"1": "Input: {{ input }}; order status: {{order_status}}"},
+        dataset=[
+            {
+                "input": "Check this order",
+                "expected_output": '{"answer":"ok"}',
+                "variables": {"order_status": "shipped"},
+            }
+        ],
+        providers=[provider],
+    )
+
+    messages = provider.payloads[0]["messages"]
+    assert messages[0]["content"] == "Input: Check this order; order status: shipped"
+    assert messages[1]["content"] == "Check this order"

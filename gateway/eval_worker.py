@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .cache import completion_cost_inr, completion_usage
 from .db.models import EvalRun
 from .guardrails import redact_pii, response_content
+from .prompt_registry import render_prompt_template
 from .providers import GeminiProvider, GroqProvider, OpenAICompatibleProvider
 
 logger = logging.getLogger("tomato-eval-runner")
@@ -43,7 +44,7 @@ async def evaluate_comparison(
     *,
     slug: str,
     versions: dict[str, str],
-    dataset: list[dict[str, str]],
+    dataset: list[dict[str, Any]],
     providers: Sequence[OpenAICompatibleProvider],
 ) -> dict[str, Any]:
     provider_semaphores = {
@@ -54,7 +55,7 @@ async def evaluate_comparison(
         *,
         version: str,
         prompt: str,
-        item: dict[str, str],
+        item: dict[str, Any],
         provider: OpenAICompatibleProvider,
     ) -> dict[str, Any]:
         raw_output = ""
@@ -63,12 +64,14 @@ async def evaluate_comparison(
         try:
             if not getattr(provider, "available", True):
                 raise RuntimeError(f"{provider.name} is not configured")
+            render_vars = {"input": item["input"], **(item.get("variables") or {})}
+            system_prompt = render_prompt_template(prompt, render_vars)
             async with provider_semaphores[provider.name]:
                 started = time.perf_counter()
                 response = await provider.create_chat_completion(
                     {
                         "messages": [
-                            {"role": "system", "content": redact_pii(prompt)},
+                            {"role": "system", "content": redact_pii(system_prompt)},
                             {"role": "user", "content": redact_pii(item["input"])},
                         ],
                         "temperature": 0,

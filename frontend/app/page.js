@@ -155,6 +155,7 @@ export default function Home() {
   const [error, setError] = useState("");
   const [promptSlug, setPromptSlug] = useState("");
   const [promptContent, setPromptContent] = useState("");
+  const [promptVariables, setPromptVariables] = useState([]);
   const [promptMessage, setPromptMessage] = useState("");
   const [evalSlug, setEvalSlug] = useState("");
   const [v1, setV1] = useState("1");
@@ -306,6 +307,7 @@ export default function Home() {
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || "Could not save prompt.");
       setPromptMessage(`Saved ${result.slug} v${result.version}${result.active ? " as active" : ""}.`);
+      setPromptVariables(result.variables || []);
       setPromptContent("");
       await refresh();
     } catch (requestError) {
@@ -330,6 +332,7 @@ export default function Home() {
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || "Could not promote prompt.");
       setPromptMessage(`Promoted ${result.slug} v${result.version}.`);
+      setPromptVariables(result.variables || []);
     } catch (requestError) {
       setPromptMessage(requestError.message || "Could not promote prompt.");
     } finally {
@@ -663,7 +666,10 @@ export default function Home() {
             <input
               id="prompt-slug"
               value={promptSlug}
-              onChange={(event) => setPromptSlug(event.target.value)}
+              onChange={(event) => {
+                setPromptSlug(event.target.value);
+                setPromptVariables([]);
+              }}
               placeholder="support-assistant"
               required
               pattern="[a-z0-9]+(?:-[a-z0-9]+)*"
@@ -672,11 +678,24 @@ export default function Home() {
             <textarea
               id="prompt-content"
               value={promptContent}
-              onChange={(event) => setPromptContent(event.target.value)}
+              onChange={(event) => {
+                setPromptContent(event.target.value);
+                setPromptVariables([]);
+              }}
               placeholder="You are a concise, helpful assistant…"
               required
               rows={5}
             />
+            <p className="form-hint">
+              Templates support {'{{variable}}'} placeholders. Invoke an active prompt with{" "}
+              <code>prompt_slug</code> on <code>/v1/chat/completions</code>, or evaluate it in the Evaluation Lab.
+            </p>
+            {promptVariables.length > 0 && (
+              <p className="form-hint">
+                Detected variables:{" "}
+                {promptVariables.map((variable) => `{{${variable}}}`).join(", ")}
+              </p>
+            )}
             <button type="submit" disabled={!apiKey || submitting}>Save new version</button>
           </form>
           <form className="form-card" onSubmit={promotePrompt}>

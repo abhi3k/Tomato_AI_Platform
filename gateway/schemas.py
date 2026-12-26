@@ -10,8 +10,17 @@ class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     model: str
-    messages: list[dict[str, Any]]
+    messages: list[dict[str, Any]] = Field(default_factory=list)
     stream: bool = False
+    prompt_slug: str | None = None
+    prompt_version: int | None = Field(default=None, gt=0)
+    prompt_variables: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def requires_messages_or_prompt_slug(self) -> "ChatCompletionRequest":
+        if "messages" not in self.model_fields_set and not self.prompt_slug:
+            raise ValueError("Either messages or prompt_slug must be provided")
+        return self
 
 
 class EvalTeamRequest(BaseModel):
@@ -36,11 +45,24 @@ class PromptResponse(BaseModel):
     version: int
     content: str
     active: bool
+    variables: list[str] = Field(default_factory=list)
+
+
+class PromptRenderRequest(BaseModel):
+    variables: dict[str, Any] = Field(default_factory=dict)
+    version: int | None = Field(default=None, gt=0)
+
+
+class PromptRenderResponse(BaseModel):
+    slug: str
+    version: int
+    rendered_content: str
 
 
 class EvalDatasetItem(BaseModel):
     input: str = Field(min_length=1, max_length=10000)
     expected_output: str = Field(min_length=1, max_length=10000)
+    variables: dict[str, Any] | None = None
 
 
 class EvalRunRequest(BaseModel):
