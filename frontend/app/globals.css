@@ -525,8 +525,15 @@ h3 {
   margin-top: 16px;
 }
 
+.agent-panel > .panel-heading {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
 .agent-panel > .form-hint {
-  margin: -10px 0 16px;
+  margin: 0 0 8px;
+  line-height: 1.5;
 }
 
 .agent-subheading {
@@ -536,8 +543,8 @@ h3 {
   gap: 12px;
 }
 
-.agent-key-hint {
-  margin: -10px 0 16px;
+.agent-panel > .agent-key-hint {
+  margin: 0 0 16px;
 }
 
 .button-secondary {
