@@ -35,6 +35,8 @@ class _MockRedis:
             return [1, "", "0", "0"]
         if "HINCRBYFLOAT" in script:
             return ["0", "0"]
+        if "local reservation_id = ARGV[3]" in script:
+            return [0, 0]
         raise AssertionError("Unexpected Redis script in in-process benchmark")
 
     async def exists(self, _key: str) -> int:

@@ -152,7 +152,7 @@ class FakeSession:
 class FakeRedis:
     def __init__(self) -> None:
         self.counts: dict[str, int] = {}
-        self.hashes: dict[str, dict[str, float | int]] = {}
+        self.hashes: dict[str, dict[str, Any]] = {}
         self.events: list[tuple[str, dict[str, str]]] = []
 
     async def eval(self, script: str, key_count: int, *args: Any) -> Any:
@@ -172,21 +172,80 @@ class FakeRedis:
             usage["spent_tokens"] = max(
                 int(usage["spent_tokens"]), int(args[4])
             )
+            usage.setdefault("reserved_inr", Decimal("0"))
+            usage.setdefault("reserved_tokens", 0)
+            reservation_id = str(args[7])
+            effective_inr = Decimal(str(usage["spent_inr"])) + Decimal(
+                str(usage["reserved_inr"])
+            )
+            effective_tokens = int(usage["spent_tokens"]) + int(
+                usage["reserved_tokens"]
+            )
             budget = Decimal(str(args[1])) if args[1] else None
             token_budget = int(args[2]) if args[2] else None
-            spent = Decimal(str(usage["spent_inr"]))
-            tokens = int(usage["spent_tokens"])
-            if budget is not None and spent >= budget:
-                return [0, "inr", str(spent), str(tokens)]
-            if token_budget is not None and tokens >= token_budget:
-                return [0, "tokens", str(spent), str(tokens)]
-            return [1, "", str(spent), str(tokens)]
+            reservation_inr_field = f"reservation:{reservation_id}:inr"
+            reservation_tokens_field = f"reservation:{reservation_id}:tokens"
+            if reservation_inr_field in usage:
+                return [1, "", str(effective_inr), str(effective_tokens)]
+            if budget is not None and effective_inr >= budget:
+                return [0, "inr", str(effective_inr), str(effective_tokens)]
+            if budget is not None and effective_inr + Decimal(str(args[5])) > budget:
+                return [0, "inr", str(effective_inr), str(effective_tokens)]
+            if token_budget is not None and effective_tokens >= token_budget:
+                return [0, "tokens", str(effective_inr), str(effective_tokens)]
+            if (
+                token_budget is not None
+                and effective_tokens + int(args[6]) > token_budget
+            ):
+                return [0, "tokens", str(effective_inr), str(effective_tokens)]
+            usage["reserved_inr"] = Decimal(str(usage["reserved_inr"])) + Decimal(
+                str(args[5])
+            )
+            usage["reserved_tokens"] = int(usage["reserved_tokens"]) + int(args[6])
+            usage[reservation_inr_field] = Decimal(str(args[5]))
+            usage[reservation_tokens_field] = int(args[6])
+            return [1, "", str(effective_inr), str(effective_tokens)]
+        if "local reservation_id = ARGV[3]" in script:
+            usage = self.hashes.setdefault(key, {})
+            reservation_id = str(args[3])
+            reserve_inr = Decimal(str(args[1]))
+            reserve_tokens = int(args[2])
+            if reservation_id:
+                inr_field = f"reservation:{reservation_id}:inr"
+                tokens_field = f"reservation:{reservation_id}:tokens"
+                if inr_field not in usage:
+                    return [0, 0]
+                reserve_inr = Decimal(str(usage.pop(inr_field)))
+                reserve_tokens = int(usage.pop(tokens_field))
+            usage["reserved_inr"] = max(
+                Decimal("0"),
+                Decimal(str(usage.get("reserved_inr", 0))) - reserve_inr,
+            )
+            usage["reserved_tokens"] = max(
+                0, int(usage.get("reserved_tokens", 0)) - reserve_tokens
+            )
+            return [str(usage["reserved_inr"]), usage["reserved_tokens"]]
         if "HINCRBYFLOAT" in script:
             usage = self.hashes.setdefault(key, {})
             input_tokens, output_tokens = int(args[1]), int(args[2])
             cost = Decimal(str(args[3]))
             usage.setdefault("spent_inr", Decimal(str(args[4])))
             usage.setdefault("spent_tokens", int(args[5]))
+            reservation_id = str(args[8])
+            reserve_inr = Decimal(str(args[6]))
+            reserve_tokens = int(args[7])
+            if reservation_id:
+                inr_field = f"reservation:{reservation_id}:inr"
+                tokens_field = f"reservation:{reservation_id}:tokens"
+                reserve_inr = Decimal(str(usage.pop(inr_field, 0)))
+                reserve_tokens = int(usage.pop(tokens_field, 0))
+            usage["reserved_inr"] = max(
+                Decimal("0"),
+                Decimal(str(usage.get("reserved_inr", 0))) - reserve_inr,
+            )
+            usage["reserved_tokens"] = max(
+                0, int(usage.get("reserved_tokens", 0)) - reserve_tokens
+            )
             usage["input_tokens"] = int(usage.get("input_tokens", 0)) + input_tokens
             usage["output_tokens"] = int(usage.get("output_tokens", 0)) + output_tokens
             usage["total_tokens"] = int(usage.get("total_tokens", 0)) + input_tokens + output_tokens

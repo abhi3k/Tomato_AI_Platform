@@ -39,9 +39,11 @@ from .db.session import create_database_engine, get_db_session
 from .evaluations import router as evaluations_router
 from .limits import (
     AuthenticatedTeam,
+    BudgetReservation,
     LimitExceeded,
     enforce_request_limits,
     record_usage,
+    release_reservation,
 )
 from .providers import GeminiProvider, GroqProvider
 from .orders import ensure_orders_schema, seed_orders
@@ -225,15 +227,32 @@ async def enforce_chat_limits(
     request: Request,
     authenticated: Annotated[AuthenticatedTeam, Depends(get_team)],
     redis: Annotated[Redis, Depends(get_redis)],
-) -> None:
+) -> AsyncIterator[None]:
     request.state.tomato_trace.update(
         team_id=str(authenticated.team.id),
         route_policy=authenticated.team.default_policy or "cheapest",
     )
+    reservation: BudgetReservation | None = None
     try:
-        await enforce_request_limits(redis, authenticated)
+        reservation = await enforce_request_limits(
+            redis,
+            authenticated,
+            reservation_id=request.state.tomato_trace["request_id"],
+        )
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+    request.state.budget_reservation = reservation
+    try:
+        yield
+    finally:
+        if reservation is not None:
+            await release_reservation(
+                redis,
+                authenticated.team.id,
+                reservation.reserve_inr,
+                reservation.reserve_tokens,
+                reservation_id=reservation.reservation_id,
+            )
 
 
 def get_forced_provider(value: str | None) -> str | None:
@@ -485,47 +504,20 @@ async def chat_completions(
             async def events() -> AsyncIterator[str]:
                 input_tokens = 0
                 output_tokens = 0
-                usage_seen = False
+                usage_data: dict[str, Any] | None = None
                 output_text: list[str] = []
                 cost = Decimal("0")
+                usage_recorded = False
                 try:
                     async for chunk in routed.chunks:
-                        if has_completion_usage(_chunk_data(chunk)):
-                            input_tokens, output_tokens = completion_usage(
-                                _chunk_data(chunk)
-                            )
-                            usage_seen = True
+                        chunk_data = _chunk_data(chunk)
+                        if has_completion_usage(chunk_data):
+                            usage_data = chunk_data
                         output_text.append(_stream_delta_text(chunk))
                         yield _sse_chunk(chunk)
-                    if not usage_seen or not input_tokens or not output_tokens:
-                        input_tokens, output_tokens = _fill_missing_usage(
-                            stream_payload,
-                            "".join(output_text),
-                            input_tokens,
-                            output_tokens,
-                        )
-                    cost = completion_cost_inr(
-                        routed.model, input_tokens, output_tokens
-                    )
-                    trace.update(
-                        prompt_tokens=input_tokens,
-                        completion_tokens=output_tokens,
-                        tokens=input_tokens + output_tokens,
-                        cost_inr=str(cost),
-                    )
-                    await record_usage(
-                        redis,
-                        session,
-                        team_id=team.id,
-                        input_tokens=input_tokens,
-                        output_tokens=output_tokens,
-                        cost_inr=cost,
-                        spent_inr=Decimal(str(team.spent_inr or 0)),
-                        spent_tokens=int(team.spent_tokens or 0),
-                    )
                     yield "data: [DONE]\n\n"
                 except (RuntimeError, ValueError) as error:
-                    logger.exception("Could not account streamed completion")
+                    logger.exception("Streamed provider completion failed")
                     yield _sse_chunk(
                         {
                             "error": {
@@ -536,6 +528,53 @@ async def chat_completions(
                         }
                     )
                 finally:
+                    if usage_data is not None:
+                        input_tokens, output_tokens = completion_usage(usage_data)
+                    if not usage_recorded and (
+                        input_tokens > 0 or output_tokens > 0 or any(output_text)
+                    ):
+                        if (
+                            usage_data is None
+                            or not input_tokens
+                            or not output_tokens
+                        ):
+                            input_tokens, output_tokens = _fill_missing_usage(
+                                stream_payload,
+                                "".join(output_text),
+                                input_tokens,
+                                output_tokens,
+                            )
+                        cost = completion_cost_inr(
+                            routed.model, input_tokens, output_tokens
+                        )
+                        trace.update(
+                            prompt_tokens=input_tokens,
+                            completion_tokens=output_tokens,
+                            tokens=input_tokens + output_tokens,
+                            cost_inr=str(cost),
+                        )
+                        reservation = request.state.budget_reservation
+                        usage_task = asyncio.create_task(
+                            record_usage(
+                                redis,
+                                session,
+                                team_id=team.id,
+                                input_tokens=input_tokens,
+                                output_tokens=output_tokens,
+                                cost_inr=cost,
+                                spent_inr=Decimal(str(team.spent_inr or 0)),
+                                spent_tokens=int(team.spent_tokens or 0),
+                                reserve_inr=reservation.reserve_inr,
+                                reserve_tokens=reservation.reserve_tokens,
+                                reservation_id=reservation.reservation_id,
+                            )
+                        )
+                        try:
+                            await asyncio.shield(usage_task)
+                        except asyncio.CancelledError:
+                            await asyncio.shield(usage_task)
+                            raise
+                        usage_recorded = True
                     trace.update(
                         provider=routed.provider,
                         model=routed.model,
@@ -646,6 +685,7 @@ async def chat_completions(
         response=redact_pii(response),
     )
     try:
+        reservation = request.state.budget_reservation
         await record_usage(
             redis,
             session,
@@ -655,6 +695,9 @@ async def chat_completions(
             cost_inr=cost,
             spent_inr=Decimal(str(team.spent_inr or 0)),
             spent_tokens=int(team.spent_tokens or 0),
+            reserve_inr=reservation.reserve_inr,
+            reserve_tokens=reservation.reserve_tokens,
+            reservation_id=reservation.reservation_id,
         )
     except (RuntimeError, ValueError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
