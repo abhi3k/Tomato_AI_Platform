@@ -132,6 +132,34 @@ fallback. Redis Stream events are published to `tomato:traces` after the
 response; the gateway also persists split and total token counts and cost to
 PostgreSQL traces.
 
+## Load Test & Gateway Overhead (G2)
+
+Run the in-process benchmark from the repository root:
+
+```powershell
+python scripts/load_test.py --in-process
+```
+
+It sends 100 streaming requests with a maximum of 50 concurrent requests
+through the FastAPI app using `httpx.ASGITransport`, mocked Redis/Postgres, and
+a deterministic provider that waits 15 ms and 20 ms between stream chunks.
+Total latency is measured client-side. Gateway overhead is calculated per
+successful request as client-observed total latency minus the measured
+mock-provider stream duration. The CLI exits non-zero when the in-process
+gateway-overhead p95 is not below 50 ms. Live `--url` mode reports gateway
+overhead as `N/A` because the public response does not expose provider-only
+duration.
+
+Measured in this workspace:
+
+| Concurrency | Requests | Success rate | Total p50 (ms) | Total p95 (ms) | Gateway overhead p50 (ms) | Gateway overhead p95 (ms) | Target |
+|---:|---:|---:|---:|---:|---:|---:|---|
+| 50 | 100 | 100.0% | 154.90 | 205.85 | 97.19 | 144.65 | **FAIL** — p95 target is <50 ms |
+
+This measurement did **not** meet the G2 overhead target. It is a local
+in-process measurement, not a deployed-network benchmark; rerun on the target
+deployment/runtime before comparing infrastructure performance.
+
 ## Reference agent
 
 See [reference-agent/README.md](./reference-agent/README.md) for the CLI,

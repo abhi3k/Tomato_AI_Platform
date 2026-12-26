@@ -74,6 +74,10 @@ files. Generated Python bytecode, pytest/Ruff caches, and `.git` are omitted.
 ├── vercel.json
 ├── docs/
 │   └── ARCHITECTURE_AND_OPERATIONS.md
+├── scripts/
+│   └── load_test.py
+├── tests/
+│   └── test_load_benchmark.py
 ├── frontend/
 │   ├── next.config.js
 │   ├── package.json
@@ -141,9 +145,9 @@ files. Generated Python bytecode, pytest/Ruff caches, and `.git` are omitted.
 | `gateway/cache_safety.py` | Extracts record identifiers and blocks semantic-cache lookup/write for stateful, personalized, creative, streaming, tool, or explicitly no-cache requests. |
 | `gateway/guardrails.py` | Recursive PII masking, blocked-topic matching, JSON-schema extraction/checking, provider output content extraction and validation. |
 | `gateway/traces.py` | `publish_trace_event` serializes request trace fields to Redis Stream `tomato:traces`; `persist_trace_event` writes directly to PostgreSQL with `ON CONFLICT(request_id) DO NOTHING`. |
-| `gateway/prompt_registry.py` | Authenticated create-version, promote-version, active-version APIs. Uses `Prompt` and SQLAlchemy. Prompt content is stored but is not automatically inserted into chat requests. |
+| `gateway/prompt_registry.py` | Authenticated create-version, promote-version, active-version, and render APIs. Uses `Prompt` and SQLAlchemy; `/v1/chat/completions` resolves registered prompts when `prompt_slug` is supplied. |
 | `gateway/evaluations.py` | Authenticated eval create/list/fetch APIs. `POST /api/evals/run` stores a pending `EvalRun` and schedules `process_eval_run` with FastAPI `BackgroundTasks`; no Redis job push. |
-| `gateway/eval_worker.py` | `evaluate_comparison` and `process_eval_run` run prompt comparisons, score results, and persist status/results. `process_eval_run` is scheduled by FastAPI `BackgroundTasks`. |
+| `gateway/eval_worker.py` | `evaluate_comparison` and `process_eval_run` run prompt comparisons through `/v1/chat/completions`, score results, and persist status/results. `process_eval_run` is scheduled by FastAPI `BackgroundTasks`. |
 | `gateway/analytics.py` | Authenticated, team-filtered `/api/metrics/summary` and `/api/traces`. Uses PostgreSQL aggregate queries and the `Trace` model. |
 | `gateway/agent_api.py` | Authenticated `/api/agent/orders` and `/api/agent/reset`; `/api/agent/chat` authenticates the API key supplied in its JSON body. |
 | `gateway/orders.py` | Idempotently creates the Postgres orders table/index, seeds/resets sample data, lists orders, and enforces policy with row-locked refund execution. |
@@ -156,7 +160,7 @@ files. Generated Python bytecode, pytest/Ruff caches, and `.git` are omitted.
 | `gateway/db/migrations.py` | `apply_gateway_migrations` applies additive schema migrations through the explicit initializer; `ensure_team_constraint_schema` checks team limit columns at startup and runs DDL only when a mismatch is found. |
 | `gateway/db/session.py` | `create_database_engine` normalizes PostgreSQL TLS URLs and creates a pre-ping async engine with a 5-connection pool plus 5 overflow; `get_db_session` yields request sessions. |
 | `gateway/requirements.txt` | Lightweight gateway dependencies: FastAPI, OpenAI SDK, SQLAlchemy/asyncpg, pgvector, Redis, httpx, jsonschema, and Uvicorn. No Torch or local embedding packages. |
-| `gateway/tests/*` | API contract/dependency stubs, cache, eval scoring, guardrail, registry/analytics, and router tests. These are unit/API tests with fakes; they do not prove external provider availability. |
+| `gateway/tests/*`, `tests/*` | API contract/dependency stubs, cache, eval scoring, guardrail, registry/analytics, router, and load-benchmark tests. These use fakes; they do not prove external provider availability. |
 
 ### Frontend
 
@@ -547,9 +551,14 @@ within the gateway function's configured 60-second maximum duration; this is
 in-process work, not a durable queue.
 
 `evaluate_comparison` runs each dataset item for each prompt version and each
-provider (Groq and Gemini), directly through the provider adapters. Results
-render each prompt with the dataset's `input` plus optional custom variables;
-the user message remains the dataset input. Results contain:
+provider (Groq and Gemini) through the gateway's `/v1/chat/completions`
+pipeline. Each sample forwards the original team Bearer key and sets
+`Cache-Control: no-cache`, so guardrails, team limits/budget accounting, and
+M7 traces apply while semantic cache hits do not distort the comparison.
+Results render each prompt with the dataset's `input` plus optional custom
+variables; the user message remains the dataset input. Per-sample inputs,
+expected and actual outputs, latency, cost, match/JSON status, and gateway trace
+IDs are persisted in `eval_runs.results`. Results also contain:
 
 * `json_validity`: count of outputs accepted by Python `json.loads`, divided
   by dataset size. Errors count as invalid.
@@ -558,15 +567,18 @@ the user message remains the dataset input. Results contain:
   separators; non-JSON strings have whitespace collapsed.
 * `p50_latency_ms`, `p95_latency_ms`, and `avg_latency_ms`; the percentile
   helper uses linear interpolation over sorted sample latencies.
-* `cost_inr`: sum of estimated model costs using output usage and the same
-  configured/default model rates as gateway accounting.
-* `errors`, `samples`, and the provider `model`.
+* `cost_inr`: sum of model costs using returned usage and the configured model
+  rates. On fallback or when provider usage is absent, evaluation cost can
+  diverge from gateway accounting because the worker uses the requested
+  provider's default model and response usage.
+* `errors`, integer `samples`, `sample_results`, and the provider `model`.
 
 Provider errors are caught per sample and counted. A run can have status
 `completed` with sample errors (including every sample failing for an
 unconfigured Groq key); inspect `errors` and scores, not just status. Eval
-calls do not go through the public gateway chat endpoint and are not included
-in the gateway's chat trace stream.
+calls are included in the gateway's chat trace stream. The Evaluation Lab
+renders expandable sample outputs and links each available trace ID to the
+Gateway Traces table.
 
 ### Async tracing and metrics (M7)
 
@@ -594,7 +606,35 @@ windows produce zero latency/rates/spend. `spend_by_team` groups the same
 already team-filtered rows, so in this authenticated endpoint it normally
 contains only that caller's team, not a cross-tenant leaderboard. Metrics
 include all persisted chat traces in the time window, including traces with
-HTTP error status; eval provider calls are not traced here.
+HTTP error status; eval provider calls are included because they use the chat
+endpoint.
+
+### Load Test & Gateway Overhead (G2)
+
+From the repository root, run:
+
+```powershell
+python scripts/load_test.py --in-process
+```
+
+The in-process mode sends 100 SSE requests with a maximum of 50 concurrent
+requests through `gateway.main:app` using `httpx.ASGITransport`. Redis and
+Postgres dependencies are mocked, and the deterministic mock provider delays
+its chunks by 15 ms and 20 ms. The load test measures end-to-end latency at the
+client and computes gateway overhead per successful request as client-observed
+total latency minus the measured mock-provider stream duration. It exits
+non-zero if p95 gateway overhead is 50 ms or higher. Live `--url` mode reports
+overhead as unavailable because the public gateway response does not expose
+provider duration.
+
+Latest measured local run:
+
+| Concurrency | Requests | Success rate | Total p50 (ms) | Total p95 (ms) | Gateway overhead p50 (ms) | Gateway overhead p95 (ms) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 50 | 100 | 100.0% | 154.90 | 205.85 | 97.19 | 144.65 |
+
+This run **does not meet** the `<50 ms` overhead target. It is an in-process
+runtime measurement, not a deployed-network benchmark.
 
 ## 5. **Data Layer & Configuration Reference**
 
@@ -1017,7 +1057,7 @@ Activate the project's selected Windows virtual environment, then run:
 ```powershell
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
 & d:\Learning\ml_learning\Github\wzdm\ai_environment\Scripts\Activate.ps1
-python -m pytest gateway\tests reference-agent\tests -q
+python -m pytest gateway\tests reference-agent\tests tests -q
 python -m ruff check gateway reference-agent
 ```
 
